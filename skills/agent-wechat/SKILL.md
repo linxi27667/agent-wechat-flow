@@ -3,9 +3,9 @@ name: agent-wechat
 description: Read, search, mirror, brief, watch, extract documents/media/voices, open/reply safely, and push chunked Markdown webhooks for WeChat (微信) and Enterprise WeChat (企业微信 / WXWork) via CLI-First (`wx` / `wecom` / `im` / `agent-wechat`), without requiring an MCP server. Use when the user asks to check WeChat or Enterprise WeChat messages, read multiple groups at once, extract PDF/Office/scanned-PDF attachments, inspect voice transcripts, push briefing/digest to group bots, open/reply to a chat safely, inspect send-log, or dispatch verified UI messages with explicit confirmation.
 ---
 
-# agent-wechat（微信 & 企业微信读写一体 CLI-First 技能 v4.0）
+# agent-wechat（微信 & 企业微信读写一体 CLI-First 技能 v4.1）
 
-通过全局零噪声命令 `wx`（个人微信，`agent-wechat` 同义）、`wecom`（企业微信 WXWork 5.x，等价 `wx --source wecom`）与 `im`（跨微信 + 企微双源聚合，等价 `wx --source all`）读取本机合法登录账号的本地聊天数据库、媒体与文档附件，**完全不依赖 MCP Server**；同时在“读”的基础上整合桌面会话定位、上下文联动回复、自动分片群机器人汇报与本地库回读四态校验，形成**“探针自检 → 读与多模态解析 → 简报分片/回复预览 → 显式确认投递 → 本地库与台账核验”**闭环。
+通过全局零噪声命令 `wx`（个人微信，`agent-wechat` 同义）、`wecom`（企业微信 WXWork 5.x，等价 `wx --source wecom`）与 `im`（跨微信 + 企微双源聚合，等价 `wx --source all`）读取本机合法登录账号的本地聊天数据库、媒体与文档附件，**完全不依赖 MCP Server 或任何外部桌面仓库**；发送端默认内置零外部依赖 Win32+WinRT OCR 原生引擎（`builtin-win32`，同时兼容企微群机器人 Webhook 自动分片与可选 `--bridge-dir`），形成**“探针自检 → 读与多模态解析 → 简报分片/回复预览 → 显式确认投递 → 本地库与台账核验”**单仓自闭环。
 
 ## 1. 环境自检与一键自愈
 
@@ -77,7 +77,7 @@ wecom reply "联系人或群名" --context 6 -m "收到，马上核对"  # 先�
 wecom send ops-bot --via webhook -m "今日日报..." --markdown --auto-chunk  # 支持 >4096B Markdown 自动安全分段
 wecom send ops-bot --via webhook -m "今日日报..." --execute
 wecom send "联系人或群名" -m "确认收到" --human-guard-ms 400 --restore-cursor
-wx send "文件传输助手" -m "测试文本" --image "C:\...\a.png" --submit-key return --execute
+wx send "文件传输助手" -m "测试文本" --image "C:\...\a.png" --submit-key return --execute # 默认内置零依赖引擎发送并回读 DB 核验 (`verified`)
 im send-log -n 20                                       # 查看本地发送台账与四态（决定可否安全重发）
 
 # 9) 增量本地镜像 / 统计画像 / 单独提取媒体 / 清理快照

@@ -6,8 +6,11 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { resolvePackageRoot } from '../utils/packageRoot.js'
 import { wecomService } from '../wecom/service.js'
 import { compactText, type WxFormat } from './format.js'
+import { findDotNetCsc, nativeOpenOrSendChat } from './nativeDesktop.js'
 import type { ChatDataProvider } from './provider.js'
 import { assertSafeOutputPath } from './safety.js'
+
+export type DesktopBackendMode = 'auto' | 'builtin' | 'external'
 
 export type SendDeliveryState =
   | 'dry_run'
@@ -298,6 +301,42 @@ export function formatSendLedger(entries: SendLedgerEntry[], format: WxFormat): 
   return lines.join('\n')
 }
 
+export function findAgentDesktopBinary(): string | null {
+  const override = process.env.AGENT_DESKTOP_BIN?.trim()
+  if (override && existsSync(override) && !/\.(cmd|bat)$/i.test(override)) {
+    return resolve(override)
+  }
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
+  const nativeName = process.platform === 'win32'
+    ? `agent-desktop-win32-${arch}.exe`
+    : `agent-desktop-${process.platform === 'darwin' ? 'darwin' : 'linux'}-${arch}`
+  const plainName = process.platform === 'win32' ? 'agent-desktop.exe' : 'agent-desktop'
+  const dirs = new Set(
+    [
+      ...(process.env.PATH || '').split(process.platform === 'win32' ? ';' : ':').filter(Boolean),
+      dirname(process.execPath),
+      process.env.APPDATA ? join(process.env.APPDATA, 'npm') : '',
+      process.env.npm_config_prefix || process.env.NPM_CONFIG_PREFIX || '',
+    ].filter(Boolean),
+  )
+  for (const d of dirs) {
+    for (const cand of [
+      join(d, plainName),
+      join(d, nativeName),
+      join(d, 'node_modules', 'agent-desktop', 'bin', nativeName),
+    ]) {
+      try {
+        if (existsSync(cand) && statSync(cand).isFile() && !/\.(cmd|bat)$/i.test(cand)) {
+          return resolve(cand)
+        }
+      } catch {
+        // ignore bad path
+      }
+    }
+  }
+  return null
+}
+
 function isValidBridgeDir(dir: string | undefined): dir is string {
   if (!dir) return false
   return (
@@ -310,6 +349,8 @@ export function discoverDesktopBridge(explicitDir?: string): {
   available: boolean
   dir?: string
   entry?: string
+  agentDesktopBin?: string
+  agentDesktopReady: boolean
 } {
   const candidates: string[] = []
   if (explicitDir?.trim()) candidates.push(resolve(explicitDir.trim()))
@@ -336,12 +377,111 @@ export function discoverDesktopBridge(explicitDir?: string): {
     // ignore scan errors
   }
 
+  const agentBin = findAgentDesktopBinary()
   for (const dir of candidates) {
     if (isValidBridgeDir(dir)) {
-      return { available: true, dir, entry: join(dir, 'cli', 'agent.cjs') }
+      return {
+        available: true,
+        dir,
+        entry: join(dir, 'cli', 'agent.cjs'),
+        ...(agentBin ? { agentDesktopBin: agentBin } : {}),
+        agentDesktopReady: Boolean(agentBin),
+      }
     }
   }
-  return { available: false }
+  return { available: false, ...(agentBin ? { agentDesktopBin: agentBin } : {}), agentDesktopReady: Boolean(agentBin) }
+}
+
+export function resolveDesktopEngine(
+  explicitDir?: string,
+  preferredBackend: DesktopBackendMode = 'auto',
+): {
+  available: boolean
+  mode: 'builtin-win32' | 'external' | 'none'
+  detail: string
+  bridge?: { dir: string; entry: string; agentDesktopReady: boolean }
+} {
+  const wantExternal = Boolean(explicitDir?.trim()) || preferredBackend === 'external'
+  if (!wantExternal) {
+    const csc = findDotNetCsc()
+    if (process.platform === 'win32' && csc) {
+      return {
+        available: true,
+        mode: 'builtin-win32',
+        detail: '内置零依赖 Win32+WinRT 桌面发送引擎就绪',
+      }
+    }
+    if (preferredBackend === 'builtin') {
+      return {
+        available: false,
+        mode: 'none',
+        detail: '未找到 Windows .NET Framework 4.0 csc.exe，无法启用内置桌面引擎',
+      }
+    }
+  }
+
+  const bridge = discoverDesktopBridge(explicitDir)
+  if (bridge.available && bridge.dir && bridge.entry) {
+    const warnSuffix = bridge.agentDesktopReady ? '' : '（警告: 缺少 agent-desktop.exe）'
+    return {
+      available: true,
+      mode: 'external',
+      detail: `外部桌面桥接就绪 (${bridge.dir})${warnSuffix}`,
+      bridge: { dir: bridge.dir, entry: bridge.entry, agentDesktopReady: bridge.agentDesktopReady },
+    }
+  }
+  return {
+    available: false,
+    mode: 'none',
+    detail: '未检测到可用桌面发送引擎（内置需要 Windows .NET 4.0，外部需 --bridge-dir）',
+  }
+}
+
+function normalizeBridgeDelivery(raw: unknown): SendDeliveryState {
+  if (raw === 'not_delivered') return 'not_delivered'
+  if (raw === 'executed_unverified' || raw === 'delivered_unverified') return 'executed_unverified'
+  if (raw === 'verified') return 'verified'
+  return 'unknown'
+}
+
+export function extractBridgeError(
+  parsed: any,
+  stderr: string,
+  code: number | null,
+): { delivery: SendDeliveryState; retry: SendRetrySafety; message: string } {
+  const errObj = parsed?.error && typeof parsed.error === 'object' ? parsed.error : null
+  const rawDisp =
+    errObj?.disposition?.delivery ??
+    parsed?.disposition?.delivery ??
+    parsed?.details?.disposition?.delivery
+  const rawRetry =
+    errObj?.disposition?.retry ??
+    parsed?.disposition?.retry ??
+    parsed?.details?.disposition?.retry
+
+  const delivery = normalizeBridgeDelivery(rawDisp)
+  const retry: SendRetrySafety =
+    delivery === 'executed_unverified'
+      ? 'unsafe'
+      : (rawRetry === 'safe' || rawRetry === 'unsafe' ? rawRetry : (delivery === 'not_delivered' ? 'safe' : 'unsafe'))
+
+  const parts: string[] = []
+  if (typeof errObj?.code === 'string' && errObj.code) parts.push(`[${errObj.code}]`)
+  else if (typeof parsed?.code === 'string' && parsed.code) parts.push(`[${parsed.code}]`)
+
+  const msgCandidate =
+    (typeof parsed?.message === 'string' && parsed.message) ||
+    (typeof errObj?.message === 'string' && errObj.message) ||
+    (typeof parsed?.error === 'string' && parsed.error) ||
+    stderr.trim() ||
+    `bridge exit=${code}`
+  parts.push(msgCandidate)
+
+  return {
+    delivery,
+    retry,
+    message: parts.join(' ').trim().slice(0, 260),
+  }
 }
 
 export function validateSendItems(items: SendItem[]): SendItem[] {
@@ -622,32 +762,39 @@ export async function verifyDeliveryInLocalDb(opts: {
   preSendSec: number
   waitMs?: number
 }): Promise<{ matched: boolean; detail: string }> {
-  const waitMs = Math.max(0, Math.min(10_000, opts.waitMs ?? 1200))
-  if (waitMs > 0) {
-    await new Promise((r) => setTimeout(r, waitMs))
-  }
-  if (opts.source === 'wecom') {
-    wecomService.clearCache()
-  }
-  try {
-    const msgs = await opts.provider.getMessagesInRange(opts.talker, 20, Math.max(0, opts.preSendSec - 3), undefined)
-    const selfMsgs = msgs.filter((m) => m.isSend === 1 && m.createTime >= opts.preSendSec - 3)
-    if (selfMsgs.length === 0) {
-      return { matched: false, detail: '本地库暂未同步到己方新消息（可能客户端落盘延迟）' }
+  const initialWait = Math.max(0, Math.min(10_000, opts.waitMs ?? 1200))
+  const delays = initialWait > 0 ? [initialWait, 1000, 1500] : [0]
+  const textItems = opts.items.filter((it) => it.type === 'text' && it.text)
+  const probeNeedle = textItems.length > 0 ? compactText(textItems[textItems.length - 1].text || '').slice(0, 24) : ''
+  let lastDetail = '本地库暂未同步到己方新消息（可能客户端落盘延迟）'
+
+  for (const delay of delays) {
+    if (delay > 0) {
+      await new Promise((r) => setTimeout(r, delay))
     }
-    const textItems = opts.items.filter((it) => it.type === 'text' && it.text)
-    if (textItems.length === 0) {
-      return { matched: true, detail: `本地库已回读到 ${selfMsgs.length} 条己方新媒体消息` }
+    if (opts.source === 'wecom') {
+      wecomService.clearCache()
     }
-    const lastText = compactText(textItems[textItems.length - 1].text || '').slice(0, 24)
-    const hit = selfMsgs.some((m) => compactText(m.parsedContent || m.content || '').includes(lastText))
-    if (hit) {
-      return { matched: true, detail: '已从本地聊天数据库回读确认己方消息落库' }
+    try {
+      const msgs = await opts.provider.getMessagesInRange(opts.talker, 20, Math.max(0, opts.preSendSec - 5), undefined)
+      const selfMsgs = msgs.filter((m) => m.isSend === 1 && m.createTime >= opts.preSendSec - 5)
+      if (selfMsgs.length === 0) {
+        lastDetail = '本地库暂未同步到己方新消息（可能客户端落盘延迟）'
+        continue
+      }
+      if (!probeNeedle) {
+        return { matched: true, detail: `本地库已回读到 ${selfMsgs.length} 条己方新媒体消息` }
+      }
+      const hit = selfMsgs.some((m) => compactText(m.parsedContent || m.content || '').includes(probeNeedle))
+      if (hit) {
+        return { matched: true, detail: '已从本地聊天数据库回读确认己方消息落库' }
+      }
+      lastDetail = '已提交发送，但本地库暂未匹配到文本摘要'
+    } catch (e: any) {
+      lastDetail = `回读检查异常: ${String(e?.message || e).slice(0, 120)}`
     }
-    return { matched: false, detail: '桥接上报已发送，但本地库暂未匹配到文本摘要' }
-  } catch (e: any) {
-    return { matched: false, detail: `回读检查异常: ${String(e?.message || e).slice(0, 120)}` }
   }
+  return { matched: false, detail: lastDetail }
 }
 
 export async function sendViaDesktopBridge(opts: {
@@ -762,18 +909,7 @@ export async function sendViaDesktopBridge(opts: {
 
   const bridgeOk = execResult.code === 0 && parsed?.ok !== false
   if (!bridgeOk) {
-    const rawDisp = parsed?.disposition?.delivery || parsed?.details?.disposition?.delivery
-    const rawRetry = parsed?.disposition?.retry || parsed?.details?.disposition?.retry
-    const delivery: SendDeliveryState =
-      rawDisp === 'not_delivered'
-        ? 'not_delivered'
-        : (rawDisp === 'executed_unverified' || rawDisp === 'delivered_unverified')
-          ? 'executed_unverified'
-          : 'unknown'
-    const retry: SendRetrySafety =
-      delivery === 'executed_unverified'
-        ? 'unsafe'
-        : (rawRetry === 'safe' || rawRetry === 'unsafe' ? rawRetry : 'unsafe')
+    const extracted = extractBridgeError(parsed, execResult.stderr, execResult.code)
     return {
       success: false,
       dryRun: false,
@@ -781,13 +917,13 @@ export async function sendViaDesktopBridge(opts: {
       source: opts.source,
       target: opts.talker,
       displayName: opts.displayName,
-      delivery,
-      retry,
+      delivery: extracted.delivery,
+      retry: extracted.retry,
       dbVerified: false,
       itemCount: opts.items.length,
       dedupeKey: opts.dedupeKey,
       bridgeDir: opts.bridge.dir,
-      error: String(parsed?.message || parsed?.error || execResult.stderr || `bridge exit=${execResult.code}`).slice(0, 240),
+      error: extracted.message,
     }
   }
 
@@ -866,6 +1002,7 @@ export async function navigateToChatSession(opts: {
   displayName: string
   execute?: boolean
   bridgeDir?: string
+  desktopBackend?: DesktopBackendMode
   navigationMode?: 'auto' | 'keyboard_first'
   saveAfterShot?: string
   allowGitRepo?: boolean
@@ -876,35 +1013,68 @@ export async function navigateToChatSession(opts: {
   const safeShot = opts.saveAfterShot
     ? assertSafeOutputPath(opts.saveAfterShot, { allowGitRepo: Boolean(opts.allowGitRepo) })
     : undefined
-  const bridge = discoverDesktopBridge(opts.bridgeDir)
+  const engine = resolveDesktopEngine(opts.bridgeDir, opts.desktopBackend || 'auto')
 
   if (!opts.execute) {
-    const readyNote = bridge.available
-      ? `桌面桥接就绪 (${bridge.dir})`
-      : '未检测到桌面桥接器 (请设 --bridge-dir 或安装 agent-browser-bridge)'
     return {
       success: true,
       dryRun: true,
       source: opts.source,
       target: opts.target,
       displayName: opts.displayName,
-      ...(bridge.dir ? { bridgeDir: bridge.dir } : {}),
+      ...(engine.bridge?.dir ? { bridgeDir: engine.bridge.dir } : {}),
       ...(safeShot ? { afterShot: safeShot } : {}),
-      detail: `预检通过（仅预览会话定位计划，加 --execute 才在桌面切换窗口）| ${readyNote}`,
+      detail: `预检通过（仅预览会话定位计划，加 --execute 才在桌面切换窗口）| ${engine.detail}`,
     }
   }
 
-  if (!bridge.available || !bridge.dir || !bridge.entry) {
+  if (!engine.available || engine.mode === 'none') {
     return {
       success: false,
       dryRun: false,
       source: opts.source,
       target: opts.target,
       displayName: opts.displayName,
-      error: '未找到桌面桥接器 (cli/agent.cjs + desktopChat.js)',
+      error: engine.detail,
     }
   }
 
+  if (engine.mode === 'builtin-win32') {
+    const res = await nativeOpenOrSendChat({
+      source: opts.source,
+      sessionName: opts.displayName,
+      navigateOnly: true,
+      navigationMode: opts.navigationMode,
+      humanGuardMs: opts.humanGuardMs,
+      restoreCursor: opts.restoreCursor,
+      saveAfterShot: safeShot,
+    })
+    if (!res.ok) {
+      return {
+        success: false,
+        dryRun: false,
+        source: opts.source,
+        target: opts.target,
+        displayName: opts.displayName,
+        bridgeDir: 'builtin-win32',
+        error: res.message || '内置引擎定位会话失败',
+      }
+    }
+    return {
+      success: true,
+      dryRun: false,
+      source: opts.source,
+      target: opts.target,
+      displayName: opts.displayName,
+      bridgeDir: 'builtin-win32',
+      navigationMethod: res.navigationMethod,
+      headerOcrMatched: res.headerOcrMatched,
+      ...(res.afterShotPath ? { afterShot: res.afterShotPath } : {}),
+      detail: `已定位会话 "${opts.displayName}" (builtin-win32, method=${res.navigationMethod || 'unknown'}, headerMatched=${Boolean(res.headerOcrMatched)})`,
+    }
+  }
+
+  const bridge = engine.bridge!
   const payload = {
     app: opts.source,
     sessionName: opts.displayName,
@@ -920,7 +1090,7 @@ export async function navigateToChatSession(opts: {
   const execResult = await new Promise<{ timedOut: boolean; code: number | null; stdout: string; stderr: string }>((resolveRun) => {
     const child = spawn(
       process.execPath,
-      [bridge.entry!, '--write', '--mode', 'exclusive', 'desktop', 'chat-send', '--stdin'],
+      [bridge.entry, '--write', '--mode', 'exclusive', 'desktop', 'chat-send', '--stdin'],
       { cwd: bridge.dir, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
     )
     let stdout = ''
@@ -976,6 +1146,7 @@ export async function navigateToChatSession(opts: {
   }
 
   if (execResult.code !== 0 || parsed?.ok === false) {
+    const extracted = extractBridgeError(parsed, execResult.stderr, execResult.code)
     return {
       success: false,
       dryRun: false,
@@ -983,7 +1154,7 @@ export async function navigateToChatSession(opts: {
       target: opts.target,
       displayName: opts.displayName,
       bridgeDir: bridge.dir,
-      error: String(parsed?.message || parsed?.error || execResult.stderr || `bridge exit=${execResult.code}`).slice(0, 240),
+      error: extracted.message,
     }
   }
 
@@ -1029,6 +1200,7 @@ export async function executeSend(opts: {
   items: SendItem[]
   execute?: boolean
   bridgeDir?: string
+  desktopBackend?: DesktopBackendMode
   navigationMode?: 'auto' | 'keyboard_first'
   humanGuardMs?: number
   restoreCursor?: boolean
@@ -1063,12 +1235,14 @@ export async function executeSend(opts: {
     ? { duplicate: false }
     : checkDuplicateSend(dedupeKey, opts.cooldownSec ?? 600)
 
-  const bridge = opts.channel === 'desktop' ? discoverDesktopBridge(opts.bridgeDir) : { available: false }
+  const engine = opts.channel === 'desktop'
+    ? resolveDesktopEngine(opts.bridgeDir, opts.desktopBackend || 'auto')
+    : null
 
   if (!opts.execute) {
     const readyNote = opts.channel === 'webhook'
       ? `Webhook 就绪 (${maskWebhookUrl(opts.webhookUrl || '')})`
-      : (bridge.available ? `桌面桥接就绪 (${bridge.dir})` : '未检测到桌面桥接器 (请设 --bridge-dir 或安装 agent-browser-bridge)')
+      : engine!.detail
     return {
       success: true,
       dryRun: true,
@@ -1081,7 +1255,7 @@ export async function executeSend(opts: {
       dbVerified: false,
       itemCount: validItems.length,
       dedupeKey,
-      ...(bridge.dir ? { bridgeDir: bridge.dir } : {}),
+      ...(engine?.bridge?.dir ? { bridgeDir: engine.bridge.dir } : (engine?.mode === 'builtin-win32' ? { bridgeDir: 'builtin-win32' } : {})),
       ...(safeShot ? { afterShot: safeShot } : {}),
       ...(opts.webhookAlias ? { webhookAlias: opts.webhookAlias } : {}),
       detail: `预检通过（未执行真实发送，加 --execute 才送达）| ${readyNote}${dup.duplicate ? ' | 注意: 10分钟内已发过相同内容' : ''}`,
@@ -1121,7 +1295,7 @@ export async function executeSend(opts: {
       dedupeKey,
     })
   } else {
-    if (!bridge.available || !bridge.dir || !bridge.entry) {
+    if (!engine || !engine.available || engine.mode === 'none') {
       return {
         success: false,
         dryRun: false,
@@ -1134,29 +1308,101 @@ export async function executeSend(opts: {
         dbVerified: false,
         itemCount: validItems.length,
         dedupeKey,
-        error: '未找到桌面发送桥接器 (cli/agent.cjs + desktopChat.js)，请检查 --bridge-dir 或改用企微 --via webhook',
+        error: engine?.detail || '未找到可用桌面发送引擎，请检查 --bridge-dir 或改用企微 --via webhook',
       }
     }
     if (!opts.provider) {
       throw new Error('desktop 发送通道需要可用的本地数据源 Provider 以便做回读校验')
     }
-    report = await sendViaDesktopBridge({
-      source: opts.source,
-      talker: opts.target,
-      displayName: opts.displayName,
-      provider: opts.provider,
-      items: validItems,
-      dedupeKey,
-      bridge: { dir: bridge.dir, entry: bridge.entry },
-      navigationMode: opts.navigationMode,
-      humanGuardMs: opts.humanGuardMs,
-      restoreCursor: opts.restoreCursor,
-      submitKey: opts.submitKey,
-      allowCurrentSession: opts.allowCurrentSession,
-      saveAfterShot: safeShot,
-      verifyDb: opts.verifyDb,
-      verifyWaitMs: opts.verifyWaitMs,
-    })
+    if (engine.mode === 'builtin-win32') {
+      const preSendSec = Math.floor(Date.now() / 1000)
+      const nativeRes = await nativeOpenOrSendChat({
+        source: opts.source,
+        sessionName: opts.displayName,
+        items: validItems,
+        navigationMode: opts.navigationMode,
+        submitKey: opts.submitKey,
+        humanGuardMs: opts.humanGuardMs,
+        restoreCursor: opts.restoreCursor,
+        saveAfterShot: safeShot,
+      })
+      if (!nativeRes.ok) {
+        report = {
+          success: false,
+          dryRun: false,
+          channel: 'desktop',
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          delivery: nativeRes.delivery,
+          retry: nativeRes.retry,
+          dbVerified: false,
+          itemCount: validItems.length,
+          dedupeKey,
+          bridgeDir: 'builtin-win32',
+          error: nativeRes.message || '内置桌面发送失败',
+        }
+      } else {
+        let dbVerified = false
+        let delivery: SendDeliveryState = nativeRes.delivery
+        let retry: SendRetrySafety = nativeRes.retry
+        let detail = '内置桌面引擎已提交发送'
+        if (opts.verifyDb !== false) {
+          const check = await verifyDeliveryInLocalDb({
+            source: opts.source,
+            talker: opts.target,
+            provider: opts.provider,
+            items: validItems,
+            preSendSec,
+            waitMs: opts.verifyWaitMs,
+          })
+          dbVerified = check.matched
+          detail = check.detail
+          if (check.matched) {
+            delivery = 'verified'
+            retry = 'not_needed'
+          }
+        }
+        const tags: string[] = []
+        if (nativeRes.navigationMethod) tags.push(`nav=${nativeRes.navigationMethod}`)
+        if (typeof nativeRes.ocrVerifiedTextCount === 'number') tags.push(`ocrVerified=${nativeRes.ocrVerifiedTextCount}`)
+        report = {
+          success: true,
+          dryRun: false,
+          channel: 'desktop',
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          delivery,
+          retry,
+          dbVerified,
+          itemCount: validItems.length,
+          dedupeKey,
+          bridgeDir: 'builtin-win32',
+          ...(nativeRes.afterShotPath ? { afterShot: nativeRes.afterShotPath } : {}),
+          detail: tags.length ? `${detail} [${tags.join(', ')}]` : detail,
+        }
+      }
+    } else {
+      const bridge = engine.bridge!
+      report = await sendViaDesktopBridge({
+        source: opts.source,
+        talker: opts.target,
+        displayName: opts.displayName,
+        provider: opts.provider,
+        items: validItems,
+        dedupeKey,
+        bridge: { dir: bridge.dir, entry: bridge.entry },
+        navigationMode: opts.navigationMode,
+        humanGuardMs: opts.humanGuardMs,
+        restoreCursor: opts.restoreCursor,
+        submitKey: opts.submitKey,
+        allowCurrentSession: opts.allowCurrentSession,
+        saveAfterShot: safeShot,
+        verifyDb: opts.verifyDb,
+        verifyWaitMs: opts.verifyWaitMs,
+      })
+    }
   }
 
   recordSendLedger({

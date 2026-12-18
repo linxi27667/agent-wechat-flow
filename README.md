@@ -1,6 +1,6 @@
-# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v4.0）
+# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v4.1）
 
-> 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**、**企业微信（`wecom` / `wx --source wecom`）**与**跨平台双源聚合（`im` / `--source all`）**本地只读查询及受控安全发送——无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、全维能力探针（`doctor`）、并发多群读取（`im read "群A,群B"`）、多模态提取（`--with-media` / `doc` / `voice`）、安全跳转与回复闭环（`open` / `reply` / `send` / `send-log` / `webhook`，默认 `--dry-run`、10 分钟防重、Markdown 自动分片、薄桌面桥接 + 本地库回读四态校验）、简报/日报直推（`briefing/digest --push-webhook`）、上下文检索（`grep -C`）、实时只读流监听（`watch`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取/定位（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
+> 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**、**企业微信（`wecom` / `wx --source wecom`）**与**跨平台双源聚合（`im` / `--source all`）**本地只读查询及受控安全发送——**单仓零外部依赖自闭环（克隆本仓即可读+多模态+发送+读库回验，无需任何外部桥接器或 `agent-desktop.exe`）**、无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、全维能力探针（`doctor`）、并发多群读取（`im read "群A,群B"`）、多模态提取（`--with-media` / `doc` / `voice`）、安全跳转与回复闭环（`open` / `reply` / `send` / `send-log` / `webhook`，默认 `--dry-run`、10 分钟防重、Markdown 自动分片、内置 Win32+WinRT 桌面发送 + 本地库回读四态校验）、简报/日报直推（`briefing/digest --push-webhook`）、上下文检索（`grep -C`）、实时只读流监听（`watch`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取/定位（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
 
 ## Windows 3 步快速上手
 
@@ -86,7 +86,7 @@ wecom clean                                              # 清理临时解密快
 - **默认 `--dry-run` 安全门禁**：`send` 默认只做参数校验、目标解析、10 分钟 SHA-256 防重体检与通道就绪检查；仅显式加 `--execute` 才真正发送。
 - **双通道架构（读写分离、松耦合）**：
   - **`--via webhook`（企微群机器人）**：毫秒级 HTTP 推送（文本/`@all`/Markdown/图片），本地别名存 `%USERPROFILE%\.weflow-cli\webhooks.json` 并自动脱敏 `key=***xxxx`。
-  - **`--via desktop`（私聊/无机器人群）**：零代码复制，自动发现本机 `agent-browser-bridge` 等桌面桥接器执行 `cli/agent.cjs desktop chat-send`，随即等待落盘并**从本地聊天库回读核验**，严格按四态契约返回 `verified` / `executed_unverified` / `not_delivered` / `unknown`（超时/未知严禁自动重发）。
+  - **`--via desktop`（私聊/无机器人群，v4.1 单仓内置零外部依赖）**：默认内置 Windows 原生 Win32 + WinRT OCR 发送引擎（首次自动用系统 `.NET 4.0 csc.exe` 编译缓存到 `%LOCALAPPDATA%\agent-wechat-flow\bin\`，无需额外下载外部桥接器或 `agent-desktop.exe`；亦保留 `--backend external --bridge-dir` 兼容），发后等待并**从本地聊天库轮询回读核验**，严格按四态契约返回 `verified` / `executed_unverified` / `not_delivered` / `unknown`（超时/未知严禁自动重发）。
 
 ```powershell
 wecom webhook add ops-bot "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."

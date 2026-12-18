@@ -6,11 +6,18 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { formatCapabilitiesText, inspectCapabilities } from '../src/wx/capabilities.js'
 import {
+  ensureNativeDesktopHelper,
+  isStrictHeaderLineMatch,
+  runNativeDesktopEnv,
+} from '../src/wx/nativeDesktop.js'
+import {
   executeSend,
+  extractBridgeError,
   formatSendLedger,
   navigateToChatSession,
   readSendLedger,
   recordSendLedger,
+  resolveDesktopEngine,
   splitMarkdownForWebhook,
 } from '../src/wx/send.js'
 import type { ChatDataProvider } from '../src/wx/provider.js'
@@ -264,5 +271,57 @@ test('readSendLedger 台账过滤排序与 inspectCapabilities 结构化体检',
   } finally {
     process.env.LOCALAPPDATA = prevLocal
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('extractBridgeError 正确解包嵌套 error 对象与 disposition，不输出 [object Object]', () => {
+  const res = extractBridgeError(
+    {
+      ok: false,
+      error: {
+        code: 'AGENT_DESKTOP_NOT_FOUND',
+        message: 'agent-desktop was not found; configure AGENT_DESKTOP_BIN',
+        disposition: { delivery: 'not_delivered', retry: 'safe' },
+      },
+    },
+    '',
+    1,
+  )
+  assert.equal(res.delivery, 'not_delivered')
+  assert.equal(res.retry, 'safe')
+  assert.match(res.message, /AGENT_DESKTOP_NOT_FOUND/)
+  assert.doesNotMatch(res.message, /\[object Object\]/)
+
+  const flat = extractBridgeError(
+    {
+      ok: false,
+      code: 'VISUAL_STATE_UNCHANGED',
+      message: 'transcript unchanged',
+      disposition: { delivery: 'delivered_unverified', retry: 'unsafe' },
+    },
+    '',
+    1,
+  )
+  assert.equal(flat.delivery, 'executed_unverified')
+  assert.equal(flat.retry, 'unsafe')
+})
+
+test('isStrictHeaderLineMatch 支持偏旁折叠/人数后缀并拦截误匹配，resolveDesktopEngine 默认选 builtin-win32', async () => {
+  assert.equal(isStrictHeaderLineMatch('文件传输助手', '文件传输助手'), true)
+  assert.equal(isStrictHeaderLineMatch('文 制专 输 且力 手', '文件传输助手'), true)
+  assert.equal(isStrictHeaderLineMatch('文件传输且力手', '文件传输助手'), true)
+  assert.equal(isStrictHeaderLineMatch('研发联调群 (12)', '研发联调群'), true)
+  assert.equal(isStrictHeaderLineMatch('另一位同事', '文件传输助手'), false)
+
+  const eng = resolveDesktopEngine()
+  assert.equal(eng.mode, 'builtin-win32')
+  assert.equal(eng.available, true)
+
+  if (process.platform === 'win32') {
+    const exePath = ensureNativeDesktopHelper()
+    assert.ok(exePath.endsWith('.exe'))
+    const env = await runNativeDesktopEnv()
+    assert.equal(env.ok, true)
+    assert.ok(Array.isArray(env.ocrLanguages))
   }
 })

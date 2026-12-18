@@ -55,6 +55,7 @@ import {
   removeWebhookAlias,
   resolveWebhookTarget,
   splitMarkdownForWebhook,
+  type DesktopBackendMode,
   type SendItem,
 } from '../src/wx/send.js'
 import { computeGlobalStats, computeTalkerStats, formatGlobalStats, formatTalkerStats } from '../src/wx/stats.js'
@@ -321,7 +322,7 @@ program
   .name(defaultSrc === 'wecom' ? 'wecom' : (defaultSrc === 'all' ? 'im' : 'wx'))
   .description('AI-Native CLI-First 微信与企业微信本地读写一体引擎')
   .option('--source <src>', '数据源: wechat | wecom | all', defaultSrc)
-  .version('4.0.0-im')
+  .version('4.1.0-im')
 
 program
   .command('doctor')
@@ -1575,12 +1576,17 @@ function collectSendItemsFromOpts(opts: Record<string, any>, fmt: WxFormat): Sen
 }
 
 function parseDesktopDeliveryOpts(opts: Record<string, any>, fmt: WxFormat): {
+  desktopBackend: DesktopBackendMode
   navMode: 'auto' | 'keyboard_first'
   submitKey?: 'return' | 'ctrl+return'
   humanGuardMs?: number
   restoreCursor?: boolean
   verifyWaitMs: number
 } {
+  const rawBackend = String(opts.backend || 'auto').trim().toLowerCase()
+  if (rawBackend !== 'auto' && rawBackend !== 'builtin' && rawBackend !== 'external') {
+    failAndExit('INVALID_ARGUMENT', `--backend 必须是 auto / builtin / external，收到: ${rawBackend}`, fmt)
+  }
   const navMode = String(opts.navigation || 'auto').trim().toLowerCase()
   if (navMode !== 'auto' && navMode !== 'keyboard_first') {
     failAndExit('INVALID_ARGUMENT', `--navigation 必须是 auto 或 keyboard_first，收到: ${navMode}`, fmt)
@@ -1600,6 +1606,7 @@ function parseDesktopDeliveryOpts(opts: Record<string, any>, fmt: WxFormat): {
     ? parseIntArg(opts.verifyWaitMs, 'verify-wait-ms', 0, 10_000, fmt)
     : 1200
   return {
+    desktopBackend: rawBackend as DesktopBackendMode,
     navMode: navMode as 'auto' | 'keyboard_first',
     submitKey,
     humanGuardMs,
@@ -1695,7 +1702,8 @@ program
   .option('--mention-all', '仅企微 Webhook 文本：@所有人')
   .option('--mentioned <list>', '仅企微 Webhook 文本：@指定成员 userid（逗号分隔）')
   .option('--execute', '显式执行真实发送（省略则仅预检 --dry-run）')
-  .option('--bridge-dir <dir>', '显式指定桌面发送桥接器目录（含 cli/agent.cjs）')
+  .option('--backend <mode>', '桌面发送后端: auto（默认内置零依赖）| builtin | external', 'auto')
+  .option('--bridge-dir <dir>', '显式指定外部桌面发送桥接器目录（含 cli/agent.cjs）')
   .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
   .option('--submit-key <key>', '桌面通道提交快捷键: return | ctrl+return')
   .option('--human-guard-ms <ms>', '桌面通道操作前键鼠让行保护毫秒数 (0-10000)')
@@ -1765,6 +1773,7 @@ program
       items,
       execute: Boolean(opts.execute),
       bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
+      desktopBackend: desktopOpts.desktopBackend,
       navigationMode: desktopOpts.navMode,
       humanGuardMs: desktopOpts.humanGuardMs,
       restoreCursor: desktopOpts.restoreCursor,
@@ -1785,7 +1794,8 @@ program
   .description('仅在桌面端定位并核验目标微信/企微聊天窗口（navigateOnly，绝不发送消息；默认 --dry-run）')
   .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--execute', '显式在桌面切到目标聊天窗口（省略则仅预检）')
-  .option('--bridge-dir <dir>', '显式指定桌面桥接器目录（含 cli/agent.cjs）')
+  .option('--backend <mode>', '桌面后端: auto（默认内置零依赖）| builtin | external', 'auto')
+  .option('--bridge-dir <dir>', '显式指定外部桌面桥接器目录（含 cli/agent.cjs）')
   .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
   .option('--human-guard-ms <ms>', '桌面操作前键鼠让行保护毫秒数 (0-10000)')
   .option('--restore-cursor', '点击后自动归位鼠标指针')
@@ -1804,6 +1814,7 @@ program
       displayName: resolved.displayName,
       execute: Boolean(opts.execute),
       bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
+      desktopBackend: desktopOpts.desktopBackend,
       navigationMode: desktopOpts.navMode,
       humanGuardMs: desktopOpts.humanGuardMs,
       restoreCursor: desktopOpts.restoreCursor,
@@ -1826,7 +1837,8 @@ program
   .option('--file <path>', '发送文件路径（可多次指定）', collectArg, [] as string[])
   .option('--sticker <path>', '发送表情包路径（可多次指定）', collectArg, [] as string[])
   .option('--execute', '显式执行真实发送并回读数据库（省略则仅 --dry-run 预览）')
-  .option('--bridge-dir <dir>', '显式指定桌面发送桥接器目录（含 cli/agent.cjs）')
+  .option('--backend <mode>', '桌面发送后端: auto（默认内置零依赖）| builtin | external', 'auto')
+  .option('--bridge-dir <dir>', '显式指定外部桌面发送桥接器目录（含 cli/agent.cjs）')
   .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
   .option('--submit-key <key>', '桌面通道提交快捷键: return | ctrl+return')
   .option('--human-guard-ms <ms>', '桌面通道操作前键鼠让行保护毫秒数 (0-10000)')
@@ -1880,6 +1892,7 @@ program
       items,
       execute: Boolean(opts.execute),
       bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
+      desktopBackend: desktopOpts.desktopBackend,
       navigationMode: desktopOpts.navMode,
       humanGuardMs: desktopOpts.humanGuardMs,
       restoreCursor: desktopOpts.restoreCursor,

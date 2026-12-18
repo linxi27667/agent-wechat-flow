@@ -3,11 +3,12 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { resolveDocPythonCommand } from './doc.js'
-import { discoverDesktopBridge, loadWebhookAliases, readSendLedger } from './send.js'
+import { discoverDesktopBridge, loadWebhookAliases, readSendLedger, resolveDesktopEngine } from './send.js'
 
 export interface PlatformCapabilities {
   delivery: {
-    desktopBridge: { available: boolean; dir?: string }
+    desktopEngine: { available: boolean; mode: 'builtin-win32' | 'external' | 'none'; detail: string }
+    desktopBridge: { available: boolean; agentDesktopReady: boolean; dir?: string }
     webhookAliases: number
     sendLedgerEntries: number
   }
@@ -29,6 +30,7 @@ export interface PlatformCapabilities {
  * 探测文档解析 Python 引擎、ffmpeg、微信 `.dat` 密钥缓存与发送通道就绪度（全只读、秒级返回）。
  */
 export function inspectCapabilities(): PlatformCapabilities {
+  const engine = resolveDesktopEngine()
   const bridge = discoverDesktopBridge()
   const webhooks = loadWebhookAliases()
   const ledger = readSendLedger({ limit: 200 })
@@ -78,7 +80,10 @@ export function inspectCapabilities(): PlatformCapabilities {
 
   return {
     delivery: {
-      desktopBridge: bridge.available ? { available: true, dir: bridge.dir } : { available: false },
+      desktopEngine: { available: engine.available, mode: engine.mode, detail: engine.detail },
+      desktopBridge: bridge.available
+        ? { available: true, agentDesktopReady: bridge.agentDesktopReady, dir: bridge.dir }
+        : { available: false, agentDesktopReady: bridge.agentDesktopReady },
       webhookAliases: Object.keys(webhooks.webhooks).length,
       sendLedgerEntries: ledger.length,
     },
@@ -92,11 +97,13 @@ export function inspectCapabilities(): PlatformCapabilities {
 }
 
 export function formatCapabilitiesText(cap: PlatformCapabilities): string {
+  const eng = cap.delivery.desktopEngine
   const b = cap.delivery.desktopBridge
   const e = cap.multimodal.docEngines
   const yn = (v: boolean) => (v ? 'Y' : 'N')
+  const extNote = b.available && !b.agentDesktopReady ? ' | externalBridge=MISSING_AGENT_DESKTOP' : ''
   return [
-    `delivery: desktopBridge=${b.available ? `OK (${b.dir})` : 'MISSING'} | webhooks=${cap.delivery.webhookAliases} | ledger=${cap.delivery.sendLedgerEntries}`,
+    `delivery: desktopEngine=${eng.mode}(${eng.available ? 'OK' : 'MISSING'})${extNote} | webhooks=${cap.delivery.webhookAliases} | ledger=${cap.delivery.sendLedgerEntries}`,
     `multimodal: docPy=${cap.multimodal.docPython} [fitz=${yn(e.pymupdf)} pypdf=${yn(e.pypdf)} openpyxl=${yn(e.openpyxl)} docx=${yn(e.docx)} pptx=${yn(e.pptx)}] | ffmpeg=${yn(cap.multimodal.ffmpeg)} | wxDatKey=${yn(cap.multimodal.wxDatKeyCached)}`,
   ].join('\n')
 }

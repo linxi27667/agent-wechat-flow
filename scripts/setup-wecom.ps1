@@ -220,27 +220,20 @@ if ($pyCmd) {
     }
 }
 
-$bridgeCandidates = @(
-    (Join-Path $env:USERPROFILE 'Desktop\AgentBrowserBridge-CrossBrowser'),
-    (Join-Path $env:USERPROFILE 'Desktop\agent-browser-bridge'),
-    (Join-Path (Split-Path -Parent $repoRoot) 'agent-browser-bridge')
+$cscCandidates = @(
+    "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
+    "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe"
 )
-$foundBridge = $null
-foreach ($bc in $bridgeCandidates) {
-    if ((Test-Path (Join-Path $bc 'cli\agent.cjs')) -and (Test-Path (Join-Path $bc 'lib\automation\scenes\desktopChat.js'))) {
-        $foundBridge = $bc
-        break
-    }
-}
-if ($foundBridge) {
-    Write-Step "Optional desktop bridge detected: $foundBridge"
+$foundCsc = $cscCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($foundCsc) {
+    Write-Step "Built-in zero-dependency Windows desktop sender ready (.NET 4.0 csc.exe)"
 } else {
-    Write-Host '[setup-wecom] Info: No desktop chat bridge detected (optional; pass --bridge-dir or use --via webhook).' -ForegroundColor Gray
+    Write-Host '[setup-wecom] Info: .NET Framework 4.0 csc.exe not found; desktop send requires --via webhook or external --bridge-dir.' -ForegroundColor Gray
 }
 
 # 9. Next steps
 Write-Host ''
-Write-Host '=== Setup Complete (v4.0) ===' -ForegroundColor Green
+Write-Host '=== Setup Complete (v4.1) ===' -ForegroundColor Green
 Write-Host 'Next steps (keep WeChat / WXWork logged in on this PC):'
 Write-Host '  wecom ready              # Extract WXWork key (DPAPI), sync 4-DB WAL snapshot, build FTS index'
 Write-Host '  wx ready                 # Setup WeChat 4.x venv, scan key, build FTS index'
