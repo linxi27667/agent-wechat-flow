@@ -1,5 +1,8 @@
+import type { MediaRecord } from '../services/exportService.js'
 import { chatService } from '../services/chatService.js'
 import type { Message } from '../types.js'
+import { locateWecomMedia } from '../wecom/media.js'
+import { wecomService } from '../wecom/service.js'
 import { mapWithConcurrency } from './concurrency.js'
 import {
   buildTruncationHint,
@@ -8,10 +11,13 @@ import {
   extractMessageContent,
   formatTimestamp,
   resolveSenderLabel,
+  sanitizeFileName,
   type WxChatType,
   type WxFormat,
 } from './format.js'
+import { extractWxMedia } from './media.js'
 import type { ChatDataProvider } from './provider.js'
+import { defaultExternalMediaDir } from './safety.js'
 
 export interface DigestOptions {
   sinceSec: number
@@ -28,6 +34,8 @@ export interface DigestSection {
   id: string
   lastTimestamp: number
   messages: Message[]
+  source?: 'wechat' | 'wecom'
+  mediaMap?: Record<string, MediaRecord & { extraPaths?: string[] }>
 }
 
 export async function collectDigestSections(
@@ -85,6 +93,55 @@ export async function collectDigestSections(
   return rawSections.filter((x): x is DigestSection => x !== null)
 }
 
+export async function attachDigestMedia(
+  sections: DigestSection[],
+  defaultSource: 'wechat' | 'wecom',
+  opts: { sinceSec?: number; untilSec?: number; fullImages?: boolean } = {},
+): Promise<void> {
+  if (sections.length === 0) return
+  let wecomAccountRoot: string | null = null
+  const needsWecom = sections.some((s) => (s.source || defaultSource) === 'wecom')
+  if (needsWecom) {
+    try {
+      wecomAccountRoot = await wecomService.getAccountRoot()
+    } catch {
+      wecomAccountRoot = null
+    }
+  }
+
+  await mapWithConcurrency(sections, 4, async (sec) => {
+    if (sec.messages.length === 0) return
+    const src = sec.source || defaultSource
+    if (src === 'wecom') {
+      if (!wecomAccountRoot) return
+      try {
+        sec.mediaMap = locateWecomMedia(wecomAccountRoot, sec.messages).mediaMap
+      } catch {
+        // non-fatal
+      }
+      return
+    }
+    const hasMediaMsg = sec.messages.some(
+      (m) => m.localType === 3 || m.localType === 34 || m.localType === 43 || (m.localType & 0xffffffff) === 49,
+    )
+    if (!hasMediaMsg) return
+    try {
+      const cleanName = sanitizeFileName(sec.chat.replace(/^\[(?:企微|微信)\]\s*/, ''))
+      const res = await extractWxMedia({
+        talker: sec.id,
+        outDir: defaultExternalMediaDir(cleanName),
+        limit: Math.max(sec.messages.length, 30),
+        sinceSec: opts.sinceSec,
+        untilSec: opts.untilSec,
+        fullImages: Boolean(opts.fullImages),
+      })
+      sec.mediaMap = res.mediaMap
+    } catch {
+      // non-fatal per-session media extraction
+    }
+  })
+}
+
 export function formatDigest(
   sections: DigestSection[],
   format: WxFormat,
@@ -99,13 +156,19 @@ export function formatDigest(
     type: sec.type,
     ...(showId ? { id: sec.id } : {}),
     messageCount: sec.messages.length,
-    messages: sec.messages.map((m) => ({
-      time: formatTimestamp(m.createTime),
-      timestamp: m.createTime,
-      sender: resolveSenderLabel(m, sec.chat),
-      isSend: Boolean(m.isSend),
-      content: extractMessageContent(m),
-    })),
+    messages: sec.messages.map((m) => {
+      const rec = sec.mediaMap?.[`${m.localId}:${m.createTime}`] ?? sec.mediaMap?.[String(m.localId)]
+      const allPaths = rec ? [rec.path, ...(rec.extraPaths || [])] : []
+      const base = extractMessageContent(m)
+      return {
+        time: formatTimestamp(m.createTime),
+        timestamp: m.createTime,
+        sender: resolveSenderLabel(m, sec.chat),
+        isSend: Boolean(m.isSend),
+        content: allPaths.length > 0 ? `${base} → ${allPaths.join(' | ')}` : base,
+        ...(allPaths.length > 0 ? { mediaPaths: allPaths } : {}),
+      }
+    }),
   }))
 
   if (format === 'json') {

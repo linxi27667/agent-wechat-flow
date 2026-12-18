@@ -182,3 +182,58 @@ test('sanitizeFileName、formatContacts、倒序与媒体路径内联标注', ()
   assert.ok(desc.indexOf('收到') < desc.indexOf('[图片]'), 'desc 应最新消息在前')
   assert.match(desc, /→ C:\\media\\wxid_123_assets\\img_10\.jpg/)
 })
+
+test('formatSessions 清理 @openim 前缀；resolveSenderLabel 识别系统消息与 multi extraPaths 渲染', () => {
+  const sess = formatSessions(
+    [
+      {
+        username: '888@chatroom',
+        displayName: '测试大群',
+        type: 0,
+        unreadCount: 0,
+        summary: '25984982265153376@openim:收到请回复',
+        sortTimestamp: 1700000000,
+        lastTimestamp: 1700000000,
+      },
+    ],
+    'text',
+  )
+  assert.match(sess, /\[成员\]: 收到请回复/)
+  assert.doesNotMatch(sess, /@openim/)
+
+  const msgs: Message[] = [
+    {
+      localId: 20,
+      serverId: '20',
+      localType: 10000,
+      createTime: 1700000100,
+      isSend: 0,
+      senderUsername: null,
+      content: '拍了拍',
+      rawContent: '拍了拍',
+      parsedContent: '[应用消息] "A" 拍了拍 "B"',
+    },
+    {
+      localId: 21,
+      serverId: '21',
+      localType: 123,
+      createTime: 1700000200,
+      isSend: 1,
+      senderUsername: null,
+      content: '汇总见两图',
+      rawContent: '汇总见两图',
+      parsedContent: '汇总见两图',
+    },
+  ]
+  const rendered = formatMessages('测试大群', msgs, 'text', {
+    mediaMap: {
+      '21:1700000200': {
+        kind: 'image',
+        path: 'C:\\cache\\a.png',
+        extraPaths: ['C:\\cache\\b.png'],
+      } as any,
+    },
+  })
+  assert.match(rendered, /\[系统\]: \[应用消息\]/)
+  assert.match(rendered, /→ C:\\cache\\a\.png \| C:\\cache\\b\.png/)
+})

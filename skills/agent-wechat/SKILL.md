@@ -1,11 +1,11 @@
 ---
 name: agent-wechat
-description: Read, search, mirror, brief, watch, and analyze local WeChat (微信) and Enterprise WeChat (企业微信 / WXWork) chat history, org directory, group members, statistics, and media via CLI-First (`wx` / `wecom` / `im` / `agent-wechat`), without requiring an MCP server. Use when the user asks to check WeChat or Enterprise WeChat (企微) messages, search chat logs, summarize a group, extract action briefings, stream live messages, inspect org/group members, build a local chat mirror, or locate chat media/files.
+description: Read, search, mirror, brief, watch, extract documents/media/voices, and analyze local WeChat (微信) and Enterprise WeChat (企业微信 / WXWork) chat history, org directory, group members, statistics, and attachments via CLI-First (`wx` / `wecom` / `im` / `agent-wechat`), without requiring an MCP server. Use when the user asks to check WeChat or Enterprise WeChat (企微) messages, read multiple groups at once, search chat logs, extract PDF/Office/scanned-PDF documents, inspect voice transcripts, build a local chat mirror, or locate chat media/files.
 ---
 
-# agent-wechat（微信 & 企业微信本地只读 CLI-First 技能 v3.0）
+# agent-wechat（微信 & 企业微信本地只读 CLI-First 技能 v3.1）
 
-通过全局零噪声命令 `wx`（个人微信，`agent-wechat` 同义）、`wecom`（企业微信 WXWork 5.x，等价 `wx --source wecom`）与 `im`（跨微信 + 企微双源聚合，等价 `wx --source all`）直接读取本机合法登录账号的本地聊天数据库，**完全不依赖 MCP Server**。
+通过全局零噪声命令 `wx`（个人微信，`agent-wechat` 同义）、`wecom`（企业微信 WXWork 5.x，等价 `wx --source wecom`）与 `im`（跨微信 + 企微双源聚合，等价 `wx --source all`）直接读取本机合法登录账号的本地聊天数据库、媒体与文档附件，**完全不依赖 MCP Server**。
 
 ## 1. 环境自检与一键自愈
 
@@ -37,39 +37,46 @@ wecom contacts -k "姓名或部门" -n 20
 wecom members "群名" -n 100              # 企微群聊活跃成员、群昵称、部门职务与发言数
 wecom org "部门或姓名" -n 50             # 企微本地通讯录组织架构清单
 
-# 2) 读取指定会话（默认正序；--with-media 在微信批解密导出，在企微关联 Cache 明文绝对路径）
+# 2) 单群或并发多群读取（逗号分隔多个群可跨微信+企微并发拉取；--with-media 自动绑定图片/文档/语音路径）
 wx read "会话或联系人名" --since 24h --with-media --max-chars 12000
-wecom read "会话或联系人名" -n 50 --with-media --max-chars 12000
-im read "唯一会话名" --since 24h --with-media
+wecom read "会话或联系人名" -n 50 --with-media --extract-files --max-chars 12000
+im read "企微群A,企微群B,微信群C,微信群D" -n 12 --with-media --max-chars 16000
 
-# 3) 跨全部历史消息毫秒搜索（加 -C N 带出前后 N 条上下文并自动合并重叠窗口）
+# 3) 文档正文提取（PDF/Word/Excel/PPT/Markdown；扫描件 PDF 自动检测并用 --render-scanned 转高清 PNG）
+im doc "文件名关键词" --max-chars 12000
+wecom doc "实盘表扫描件" --render-scanned --max-pages 3
+wx doc "C:\path\to\file.pdf"
+
+# 4) 语音消息汇总与原生/离线转文字（企微 msg_voice2text + 微信 4.x 原生转文字 + .silk/.opus 路径）
+wecom voice "会话名" -n 100
+wx voice "会话名" -n 500
+im voice "唯一会话名" --transcribe
+
+# 5) 跨全部历史消息毫秒搜索（加 -C N 带出前后 N 条上下文并自动合并重叠窗口）
 wx grep "关键词" --since 7d -n 20 --with-text
 wecom grep "关键词" -C 2 --since 30d --format text
 im grep "关键词" -C 2 -n 15              # 双库并行搜索并按时间合并
 
-# 4) 日报聚合 & 高密行动简报（自动提炼 @提及、决策拍板、阻塞异常、待办与近期文件/卡片）
-wecom digest --since 24h --max-sessions 15 --max-per-chat 30 --max-chars 20000
+# 6) 日报聚合 & 高密行动简报（digest --with-media 也可内联图片/文件真实路径）
+im digest --type group --since 24h --with-media --max-sessions 10 --max-chars 20000
 im briefing --since 24h --max-sessions 15 --max-per-chat 50 --format text
 
-# 5) 实时只读流式监听（适合轮询监控特定群/关键词）
+# 7) 实时只读流式监听（适合轮询监控特定群/关键词）
 wecom watch --since 10m --interval 3
 im watch --chats "群名A,群名B" --keyword "异常" --format jsonl --duration 60
 wecom watch --once
 
-# 6) 增量同步到本地纯文本/Markdown 镜像目录（按月归档 + INDEX.md，AI 可直接检索/read_file）
+# 8) 增量本地镜像 / 统计画像 / 单独提取媒体 / 清理快照
 wx mirror --out "%LOCALAPPDATA%\agent-wechat-flow\mirror" --since 30d --format md
 wecom mirror --out "%LOCALAPPDATA%\agent-wechat-flow\wecom-mirror" --since 30d --format md
-
-# 7) 统计画像 / 媒体定位与导出 / 清理临时快照（不删 DPAPI 密钥）
 wecom stats
-wecom stats "会话名" -n 2000
-wx media "会话名" -n 100 --full-images
-wecom media "会话名" -n 100              # 直接定位 WXWork\Cache 下图片/文件/视频本地路径（可加 --out 安全拷贝）
+wx media "会话名" -n 100 --types image,file,video,voice
+wecom media "会话名" -n 100
 wecom clean
 ```
 
 ## 3. 安全与上下文纪律（硬约束）
 
-1. **`.git` 防泄露门禁**：`mirror`、`media --out` 与所有 `--out <file>` 默认拒绝写入任何 Git 仓库或 Obsidian 知识库（触发 `UNSAFE_OUTPUT_PATH`），导出产物必须放在仓库外部目录。
-2. **控制上下文体积**：优先使用 `--since`、`--limit` 与 `--max-chars`（`read`/`grep` 默认 `12000`，`digest` 默认 `20000`，`briefing` 默认 `16000`）；给 AI 总结优先用 `--format text` 或 `md`，脚本解析用 `--format json` / `jsonl`。
+1. **`.git` 防泄露门禁**：`mirror`、`media --out`、`doc --render-scanned` 与所有 `--out <file>` 默认拒绝写入任何 Git 仓库或 Obsidian 知识库（触发 `UNSAFE_OUTPUT_PATH`），导出产物必须放在仓库外部目录。
+2. **控制上下文体积**：优先使用 `--since`、`--limit` 与 `--max-chars`（`read`/`grep`/`doc`/`voice` 默认 `12000`，`digest` 默认 `20000`，`briefing` 默认 `16000`）；给 AI 总结优先用 `--format text` 或 `md`，脚本解析用 `--format json` / `jsonl`。
 3. **只读本地边界**：仅用于读取用户本人在当前电脑合法登录的账号历史，绝不向任何个人或群聊发送消息，绝不将密钥、盐值、DPAPI 密文、账号数字 ID 或聊天正文写入 Git 仓或公开文档；读到聊天记录中若含密码，回复中必须脱敏。

@@ -59,6 +59,8 @@ export interface WecomDirectoryIndex {
 
 export interface WecomMessageWithSender extends Message {
   senderDisplay?: string
+  mediaFileNames?: string[]
+  fileIds?: string[]
   mediaHints?: string[]
   mediaSize?: number
 }
@@ -498,6 +500,8 @@ function rowToMessage(row: RawMsgRow, dir: WecomDirectoryIndex): WecomMessageWit
     parsedContent: text,
     mediaType: decoded.mediaType,
     mediaFileName: decoded.mediaFileName,
+    mediaFileNames: decoded.mediaFileNames,
+    fileIds: decoded.fileIds,
     mediaHints: decoded.mediaHints,
     mediaSize: decoded.size,
     appTitle: decoded.appTitle,

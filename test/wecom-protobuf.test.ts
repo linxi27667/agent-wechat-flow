@@ -161,10 +161,10 @@ test('summarizeEmbeddedCardJson、isOpaqueIdentifier、视频与系统事件及 
   })
   assert.equal(
     summarizeEmbeddedCardJson(cardJson),
-    '考勤异常提醒 · 昨日漏打卡1次 · 日期:2026-12-17',
+    '考勤异常提醒 · 昨日漏打卡1次 · 日期:2026-12-17 · 状态:待补卡',
   )
   const cardPayload = decodeWecomMessagePayload(561, fieldBytes(1, Buffer.from(cardJson, 'utf8')))
-  assert.equal(cardPayload.text, '[卡片] 考勤异常提醒 · 昨日漏打卡1次 · 日期:2026-12-17')
+  assert.equal(cardPayload.text, '[卡片] 考勤异常提醒 · 昨日漏打卡1次 · 日期:2026-12-17 · 状态:待补卡')
 
   // Opaque tokens & jump URIs filtered
   assert.equal(isOpaqueIdentifier('CAEQ1234567890abcdef'), true)
@@ -198,4 +198,31 @@ test('summarizeEmbeddedCardJson、isOpaqueIdentifier、视频与系统事件及 
     isReport: true,
   })
   assert.equal(decodeDocumentConversationMeta('R:9001002', docMetaRaw), null)
+})
+
+test('ct=573 detail_list 卡片、wwcdn 图标过滤与 ct=123 多图片/fileId 复合提取', () => {
+  const hrJson = JSON.stringify({
+    logo_image: { url: 'https://wwcdn.weixin.qq.com/node/wework/images/icon_____10085headicon.png' },
+    card_title: { title: '待处理事项提醒' },
+    detail_list: [
+      { title: '待转正：', sub_title: '8人' },
+      { title: '合同到期：', sub_title: '98人' },
+    ],
+  })
+  assert.equal(
+    summarizeEmbeddedCardJson(hrJson),
+    '待处理事项提醒 · 待转正：8人 · 合同到期：98人',
+  )
+
+  const mixed123 = concatBytes(
+    fieldBytes(1, Buffer.from('https://wwcdn.weixin.qq.com/node/wework/images/icon.png', 'utf8')),
+    fieldBytes(2, Buffer.from('请查看以下两张现场截图和说明文档', 'utf8')),
+    fieldBytes(3, fieldBytes(1, Buffer.from('306b020102046430620201000204df8f849b02030f4df90204db752fb70204', 'utf8'))),
+    fieldBytes(4, fieldBytes(2, Buffer.from('现场图1.png', 'utf8'))),
+    fieldBytes(5, fieldBytes(2, Buffer.from('现场图2.png', 'utf8'))),
+  )
+  const decoded123 = decodeWecomMessagePayload(123, mixed123)
+  assert.equal(decoded123.text, '请查看以下两张现场截图和说明文档\n现场图1.png\n现场图2.png')
+  assert.equal(decoded123.fileIds?.length, 1)
+  assert.deepEqual(decoded123.mediaFileNames, ['现场图1.png', '现场图2.png'])
 })

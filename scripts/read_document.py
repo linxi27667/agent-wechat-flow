@@ -47,17 +47,78 @@ def read_plain(path):
     raise RuntimeError('文本编码认不出来（试过 utf-8 / gbk / utf-16）')
 
 
-def read_pdf(path):
+def read_pdf_with_meta(path, render_scanned_dir=None, max_pages=3):
+    """读 PDF：优先 PyMuPDF (fitz) -> pypdf -> pdftotext；扫描件可按需渲染 PNG 页图。"""
+    pages_count = None
+    extracted = None
+    last_errs = []
+
     try:
-        r = subprocess.run(['pdftotext', '-layout', path, '-'],
-                           capture_output=True, timeout=60)
+        import fitz  # PyMuPDF
+        doc = fitz.open(path)
+        pages_count = len(doc)
+        parts = []
+        for idx, page in enumerate(doc):
+            txt = (page.get_text('text') or '').strip()
+            if txt:
+                parts.append(f'[第 {idx + 1} 页]\n{txt}')
+        extracted = '\n\n'.join(parts)
+        is_scanned = pages_count > 0 and len(extracted.strip()) < max(20, 20 * min(pages_count, 3))
+        rendered = []
+        if is_scanned and render_scanned_dir:
+            os.makedirs(render_scanned_dir, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(path))[0]
+            limit = min(pages_count, max(1, int(max_pages)))
+            for i in range(limit):
+                pix = doc[i].get_pixmap(dpi=150)
+                out_png = os.path.join(render_scanned_dir, f'{stem}_page_{i + 1}.png')
+                pix.save(out_png)
+                rendered.append(out_png)
+        doc.close()
+        return extracted, {'scanned': is_scanned, 'pages': pages_count, 'rendered_pages': rendered}
+    except ImportError:
+        last_errs.append('fitz 没装')
+    except Exception as exc:
+        last_errs.append(f'fitz 失败: {str(exc)[:100]}')
+
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(path)
+        pages_count = len(reader.pages)
+        parts = []
+        for idx, page in enumerate(reader.pages):
+            txt = (page.extract_text() or '').strip()
+            if txt:
+                parts.append(f'[第 {idx + 1} 页]\n{txt}')
+        extracted = '\n\n'.join(parts)
+        is_scanned = pages_count > 0 and len(extracted.strip()) < max(20, 20 * min(pages_count, 3))
+        return extracted, {'scanned': is_scanned, 'pages': pages_count, 'rendered_pages': []}
+    except ImportError:
+        last_errs.append('pypdf 没装')
+    except Exception as exc:
+        last_errs.append(f'pypdf 失败: {str(exc)[:100]}')
+
+    try:
+        kwargs = {'capture_output': True, 'timeout': 60}
+        if os.name == 'nt':
+            kwargs['creationflags'] = 0x08000000
+        r = subprocess.run(['pdftotext', '-layout', path, '-'], **kwargs)
+        if r.returncode == 0:
+            text = r.stdout.decode('utf-8', 'replace')
+            is_scanned = len(text.strip()) < 20
+            return text, {'scanned': is_scanned, 'pages': None, 'rendered_pages': []}
+        last_errs.append('pdftotext 失败: ' + r.stderr.decode('utf-8', 'replace')[:120])
     except FileNotFoundError:
-        raise RuntimeError('pdftotext 没装，读不了 PDF')
+        last_errs.append('pdftotext 没装')
     except subprocess.TimeoutExpired:
-        raise RuntimeError('PDF 解析超时（60s）')
-    if r.returncode != 0:
-        raise RuntimeError('pdftotext 失败: ' + r.stderr.decode('utf-8', 'replace')[:200])
-    return r.stdout.decode('utf-8', 'replace')
+        last_errs.append('PDF 解析超时（60s）')
+
+    raise RuntimeError('、'.join(last_errs) or '无法读取 PDF')
+
+
+def read_pdf(path):
+    text, _meta = read_pdf_with_meta(path)
+    return text
 
 
 def read_doc(path):
@@ -133,19 +194,33 @@ def read_xlsx(path):
 def read_pptx(path):
     try:
         from pptx import Presentation
-    except ImportError:
-        raise RuntimeError('python-pptx 没装，读不了 .pptx')
-    prs = Presentation(path)
-    parts = []
-    for i, slide in enumerate(prs.slides):
-        parts.append(f'[幻灯片 {i + 1}]')
-        for shape in slide.shapes:
-            if shape.has_text_frame and shape.text_frame.text.strip():
-                parts.append(shape.text_frame.text)
-            if shape.has_table:
-                for row in shape.table.rows:
-                    parts.append(' | '.join(c.text.strip() for c in row.cells))
-    return '\n'.join(parts)
+        prs = Presentation(path)
+        parts = []
+        for i, slide in enumerate(prs.slides):
+            parts.append(f'[幻灯片 {i + 1}]')
+            for shape in slide.shapes:
+                if shape.has_text_frame and shape.text_frame.text.strip():
+                    parts.append(shape.text_frame.text)
+                if shape.has_table:
+                    for row in shape.table.rows:
+                        parts.append(' | '.join(c.text.strip() for c in row.cells))
+        return '\n'.join(parts)
+    except Exception:
+        import zipfile
+        import xml.etree.ElementTree as ET
+        import re as _re
+        parts = []
+        with zipfile.ZipFile(path, 'r') as zf:
+            slides = sorted(
+                (n for n in zf.namelist() if _re.match(r'^ppt/slides/slide\d+\.xml$', n)),
+                key=lambda s: int(_re.search(r'(\d+)\.xml$', s).group(1)),
+            )
+            for idx, sname in enumerate(slides):
+                root = ET.fromstring(zf.read(sname))
+                texts = [el.text.strip() for el in root.iter() if el.tag.endswith('}t') and el.text and el.text.strip()]
+                if texts:
+                    parts.append(f'[幻灯片 {idx + 1}]\n' + ' '.join(texts))
+        return '\n'.join(parts)
 
 
 def read_html(path):
@@ -192,6 +267,8 @@ def main():
     ap.add_argument('--wechat-dir', help='微信文件根目录（按文件名搜索时用）')
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--max-chars', type=int, default=20000)
+    ap.add_argument('--render-scanned-dir', default='', help='若 PDF 为纯扫描图且可渲染，输出每页 PNG 到该目录')
+    ap.add_argument('--max-pages', type=int, default=3, help='扫描 PDF 最多渲染页数（默认 3）')
     ap.add_argument('--locate-only', action='store_true',
                     help='只按 --name 定位真实路径，不解析内容（给调用方过权限门用）')
     args = ap.parse_args()
@@ -199,7 +276,8 @@ def main():
     if not args.path and not args.name:
         ap.error('要给 --path 或 --name 之一')
     out = {'ok': False, 'text': '', 'format': '', 'truncated': False,
-           'chars': 0, 'found_path': '', 'candidates': []}
+           'chars': 0, 'found_path': '', 'candidates': [], 'scanned': False,
+           'pages': None, 'rendered_pages': []}
     try:
         candidates = []
         if args.name and not (args.path and os.path.isfile(os.path.expanduser(args.path))):
@@ -209,6 +287,7 @@ def main():
             out['candidates'] = candidates[:10]
         else:
             path = os.path.abspath(os.path.expanduser(args.path))
+            out['found_path'] = path
         # 只定位：拿到真实路径就返回，不读内容
         if args.locate_only:
             out['ok'] = True
@@ -222,7 +301,6 @@ def main():
             raise RuntimeError('不是普通文件: ' + path)
         ext = os.path.splitext(path)[1].lower()
         handlers = {
-            '.pdf': read_pdf,
             '.doc': read_doc, '.docx': read_docx,       # 老 Word 走 antiword
             '.xls': read_xls,                            # 老 Excel 走 xlrd
             '.xlsx': read_xlsx, '.xlsm': read_xlsx,
@@ -232,9 +310,19 @@ def main():
         # .ppt（老 PowerPoint）没有可用转换器，如实报不支持——不假装能读。
         if ext == '.ppt':
             raise RuntimeError('.ppt 是老格式，没有可用转换器；请另存为 .pptx 再读')
-        handler = handlers.get(ext, read_plain)
         out['format'] = ext or 'text'
-        text = handler(path)
+        if ext == '.pdf':
+            text, pdf_meta = read_pdf_with_meta(
+                path,
+                render_scanned_dir=args.render_scanned_dir.strip() or None,
+                max_pages=args.max_pages,
+            )
+            out['scanned'] = bool(pdf_meta.get('scanned'))
+            out['pages'] = pdf_meta.get('pages')
+            out['rendered_pages'] = pdf_meta.get('rendered_pages') or []
+        else:
+            handler = handlers.get(ext, read_plain)
+            text = handler(path)
         if len(text) > args.max_chars:
             out['truncated'] = True
             text = text[:args.max_chars]

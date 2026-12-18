@@ -1,7 +1,8 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import type { MediaRecord } from '../services/exportService.js'
 import type { Message } from '../types.js'
+import { openSqliteDb } from './nodeSqlite.js'
 import type { WecomMessageWithSender } from './store.js'
 
 export interface WecomMediaHit {
@@ -11,7 +12,7 @@ export interface WecomMediaHit {
   name: string
   path: string
   sizeBytes: number
-  matchedBy: 'month+name' | 'name' | 'md5-hint'
+  matchedBy: 'mapping-key' | 'mapping-thumb' | 'mapping-md5' | 'month+name' | 'name' | 'md5-hint'
 }
 
 interface CacheEntry {
@@ -23,12 +24,98 @@ interface CacheEntry {
   sizeBytes: number
 }
 
+interface MappingEntry {
+  kind: string
+  path: string
+  name: string
+  isThumb: boolean
+}
+
+interface CacheMappingIndex {
+  byKey: Map<string, MappingEntry>
+  byMd5: Map<string, MappingEntry>
+}
+
 const CACHE_SUBDIRS: ReadonlyArray<{ rel: string; kind: string }> = [
   { rel: 'Cache\\File', kind: 'file' },
   { rel: 'Cache\\Image', kind: 'image' },
   { rel: 'Cache\\Video', kind: 'video' },
   { rel: 'Cache\\Voice', kind: 'voice' },
 ]
+
+const MAPPING_TYPE_DIR: Record<number, { rel: string; kind: string }> = {
+  1: { rel: 'Cache\\File', kind: 'file' },
+  2: { rel: 'Cache\\Image', kind: 'image' },
+  3: { rel: 'Cache\\Voice', kind: 'voice' },
+  4: { rel: 'Cache\\Video', kind: 'video' },
+}
+
+export function loadCacheMappingIndex(accountRoot: string): CacheMappingIndex {
+  const byKey = new Map<string, MappingEntry>()
+  const byMd5 = new Map<string, MappingEntry>()
+  const mappingDir = join(accountRoot, 'CacheMapping')
+  if (!existsSync(mappingDir)) return { byKey, byMd5 }
+
+  let dbFiles: string[] = []
+  try {
+    dbFiles = readdirSync(mappingDir)
+      .filter((n) => n.toLowerCase().endsWith('.db'))
+      .map((n) => join(mappingDir, n))
+  } catch {
+    return { byKey, byMd5 }
+  }
+
+  for (const dbPath of dbFiles) {
+    let db
+    try {
+      db = openSqliteDb(dbPath, true)
+      const rows = db
+        .prepare('SELECT type, key, file_name, file_md5 FROM mapping WHERE file_name IS NOT NULL')
+        .all()
+      for (const r of rows) {
+        const typ = Number(r.type || 0)
+        const spec = MAPPING_TYPE_DIR[typ]
+        const rawKey = String(r.key || '').trim()
+        const rawFile = String(r.file_name || '').trim()
+        const rawMd5 = String(r.file_md5 || '').trim().toLowerCase()
+        if (!spec || !rawFile) continue
+        const fullPath = isAbsolute(rawFile) ? rawFile : join(accountRoot, spec.rel, rawFile)
+        const isThumb = rawKey.endsWith('_thumb')
+        const baseKey = isThumb ? rawKey.slice(0, -'_thumb'.length) : rawKey
+        const entry: MappingEntry = {
+          kind: spec.kind,
+          path: fullPath,
+          name: basename(fullPath),
+          isThumb,
+        }
+        if (rawKey && !byKey.has(rawKey)) {
+          byKey.set(rawKey, entry)
+        }
+        if (baseKey) {
+          const prev = byKey.get(baseKey)
+          if (!prev || (prev.isThumb && !entry.isThumb)) {
+            byKey.set(baseKey, entry)
+          }
+        }
+        if (rawMd5 && /^[0-9a-f]{32}$/.test(rawMd5)) {
+          const prev = byMd5.get(rawMd5)
+          if (!prev || (prev.isThumb && !entry.isThumb)) {
+            byMd5.set(rawMd5, entry)
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted/locked auxiliary cache db
+    } finally {
+      try {
+        db?.close()
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+  return { byKey, byMd5 }
+}
 
 function walkCacheDir(dir: string, kind: string, depth: number, out: CacheEntry[]): void {
   if (depth > 4 || !existsSync(dir)) return
@@ -80,7 +167,12 @@ export function indexWecomCacheFiles(accountRoot: string): {
     if (m) {
       const hash = m[1].toLowerCase()
       const existing = byStemMd5.get(hash)
-      if (!existing || item.lowerName.endsWith('.jpg') || item.lowerName.endsWith('.png')) {
+      if (
+        !existing ||
+        item.lowerName.endsWith('.jpg') ||
+        item.lowerName.endsWith('.png') ||
+        !existing.lowerName.includes('.')
+      ) {
         byStemMd5.set(hash, item)
       }
     }
@@ -95,13 +187,14 @@ function monthDirFromSec(sec: number): string | null {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
 }
 
-function normalizeKindFromMessage(m: Message): MediaRecord['kind'] {
-  if (m.mediaType === '图片') return 'image'
-  if (m.mediaType === '语音') return 'voice'
+function normalizeKindFromMessage(m: Message, hintKind?: string): MediaRecord['kind'] {
+  if (hintKind === 'image' || m.mediaType === '图片') return 'image'
+  if (hintKind === 'voice' || m.mediaType === '语音') return 'voice'
   return 'file'
 }
 
-function displayKindFromMessage(m: Message): string {
+function displayKindFromMessage(m: Message, hintKind?: string): string {
+  if (hintKind) return hintKind
   if (m.mediaType === '图片') return 'image'
   if (m.mediaType === '文件') return 'file'
   if (m.mediaType === '视频') return 'video'
@@ -109,73 +202,126 @@ function displayKindFromMessage(m: Message): string {
   return 'file'
 }
 
+function safeSize(p: string): number {
+  try {
+    return statSync(p).size
+  } catch {
+    return 0
+  }
+}
+
 export function locateWecomMedia(
   accountRoot: string,
   messages: WecomMessageWithSender[],
-): { mediaMap: Record<string, MediaRecord>; items: WecomMediaHit[] } {
-  const index = indexWecomCacheFiles(accountRoot)
-  const mediaMap: Record<string, MediaRecord> = {}
+): { mediaMap: Record<string, MediaRecord & { extraPaths?: string[] }>; items: WecomMediaHit[] } {
+  const mapping = loadCacheMappingIndex(accountRoot)
+  let fsIndex: ReturnType<typeof indexWecomCacheFiles> | null = null
+  const ensureFsIndex = () => {
+    if (!fsIndex) fsIndex = indexWecomCacheFiles(accountRoot)
+    return fsIndex
+  }
+
+  const mediaMap: Record<string, MediaRecord & { extraPaths?: string[] }> = {}
   const items: WecomMediaHit[] = []
-  const seenKey = new Set<string>()
 
   for (const m of messages) {
     const ext = m as WecomMessageWithSender
-    const fname = ext.mediaFileName?.trim()
+    const fileIds = ext.fileIds || []
+    const names = ext.mediaFileNames && ext.mediaFileNames.length > 0
+      ? ext.mediaFileNames
+      : (ext.mediaFileName?.trim() ? [ext.mediaFileName.trim()] : [])
     const hints = ext.mediaHints || []
-    if (!fname && hints.length === 0) continue
+    if (fileIds.length === 0 && names.length === 0 && hints.length === 0) continue
 
     const month = monthDirFromSec(m.createTime)
-    let matched: CacheEntry | undefined
-    let matchedBy: WecomMediaHit['matchedBy'] = 'name'
+    const msgMatches: Array<{ path: string; kind: string; name: string; sizeBytes: number; matchedBy: WecomMediaHit['matchedBy'] }> = []
+    const seenPath = new Set<string>()
+    const addMatch = (path: string, kind: string, name: string, sizeBytes: number, matchedBy: WecomMediaHit['matchedBy']) => {
+      const low = path.toLowerCase()
+      if (seenPath.has(low) || !existsSync(path)) return
+      const sz = sizeBytes > 0 ? sizeBytes : safeSize(path)
+      if (sz <= 0) return
+      seenPath.add(low)
+      msgMatches.push({ path, kind, name: name || basename(path), sizeBytes: sz, matchedBy })
+    }
 
-    if (fname) {
-      const cands = index.byLowerName.get(fname.toLowerCase()) || []
-      if (cands.length > 0) {
+    // 1. Exact CacheMapping lookup by fileId
+    for (const fid of fileIds) {
+      const exact = mapping.byKey.get(fid)
+      if (exact && existsSync(exact.path)) {
+        addMatch(exact.path, exact.kind, exact.name, 0, exact.isThumb ? 'mapping-thumb' : 'mapping-key')
+        continue
+      }
+      const thumb = mapping.byKey.get(`${fid}_thumb`)
+      if (thumb && existsSync(thumb.path)) {
+        addMatch(thumb.path, thumb.kind, thumb.name, 0, 'mapping-thumb')
+      }
+    }
+
+    // 2. CacheMapping lookup by MD5
+    for (const h of hints) {
+      const hit = mapping.byMd5.get(h.toLowerCase())
+      if (hit && existsSync(hit.path)) {
+        addMatch(hit.path, hit.kind, hit.name, 0, 'mapping-md5')
+      }
+    }
+
+    // 3. Fallback to filesystem index (only scanned lazily when CacheMapping didn't cover everything)
+    const needFsName = names.length > msgMatches.length
+    const needFsHint = msgMatches.length === 0 && hints.length > 0
+    if (needFsName || needFsHint) {
+      const idx = ensureFsIndex()
+      for (const fname of names) {
+        const cands = idx.byLowerName.get(fname.toLowerCase()) || []
+        if (cands.length === 0) continue
+        let chosen: CacheEntry | undefined
+        let matchedBy: WecomMediaHit['matchedBy'] = 'name'
         if (month) {
-          matched = cands.find((c) => c.dirParts.includes(month))
-          if (matched) matchedBy = 'month+name'
+          chosen = cands.find((c) => c.dirParts.includes(month))
+          if (chosen) matchedBy = 'month+name'
         }
-        if (!matched) {
-          matched = ext.mediaSize
+        if (!chosen) {
+          chosen = ext.mediaSize
             ? (cands.find((c) => c.sizeBytes === ext.mediaSize) || cands[0])
             : cands[0]
           matchedBy = 'name'
         }
+        if (chosen) {
+          addMatch(chosen.path, chosen.kind, fname, chosen.sizeBytes, matchedBy)
+        }
       }
-    }
-
-    if (!matched && hints.length > 0) {
-      for (const h of hints) {
-        const hit = index.byStemMd5.get(h.toLowerCase())
-        if (hit) {
-          matched = hit
-          matchedBy = 'md5-hint'
-          break
+      if (msgMatches.length === 0) {
+        for (const h of hints) {
+          const hit = idx.byStemMd5.get(h.toLowerCase())
+          if (hit) {
+            addMatch(hit.path, hit.kind, hit.name, hit.sizeBytes, 'md5-hint')
+            break
+          }
         }
       }
     }
 
-    if (!matched || !existsSync(matched.path)) continue
+    if (msgMatches.length === 0) continue
     const recKey = `${m.localId}:${m.createTime}`
-    if (seenKey.has(recKey)) continue
-    seenKey.add(recKey)
-
-    const kind = normalizeKindFromMessage(m)
-    const displayKind = displayKindFromMessage(m)
+    const primary = msgMatches[0]
+    const kind = normalizeKindFromMessage(m, primary.kind)
     mediaMap[recKey] = {
       kind,
-      name: fname || basename(matched.path),
-      path: matched.path,
+      name: primary.name,
+      path: primary.path,
+      ...(msgMatches.length > 1 ? { extraPaths: msgMatches.slice(1).map((x) => x.path) } : {}),
     }
-    items.push({
-      localId: m.localId,
-      createTime: m.createTime,
-      kind: displayKind,
-      name: fname || basename(matched.path),
-      path: matched.path,
-      sizeBytes: matched.sizeBytes,
-      matchedBy,
-    })
+    for (const hit of msgMatches) {
+      items.push({
+        localId: m.localId,
+        createTime: m.createTime,
+        kind: displayKindFromMessage(m, hit.kind),
+        name: hit.name,
+        path: hit.path,
+        sizeBytes: hit.sizeBytes,
+        matchedBy: hit.matchedBy,
+      })
+    }
   }
 
   return { mediaMap, items }

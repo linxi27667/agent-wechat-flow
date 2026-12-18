@@ -154,8 +154,22 @@ export function extractMessageContent(m: Message): string {
 
 export function resolveSenderLabel(m: Message, talkerLabel: string): string {
   if (m.isSend) return '我'
+  const text = String(m.parsedContent || '')
+  if (
+    m.localType === 10000 ||
+    /^\[应用消息\]\s*"[^"]+"\s*拍了拍/.test(text) ||
+    /^"[^"]+"\s*撤回了一条消息/.test(text)
+  ) {
+    return '[系统]'
+  }
   const withDisplay = m as Message & { senderDisplay?: string }
   return withDisplay.senderDisplay || m.senderUsername || talkerLabel
+}
+
+export function scrubSessionSummary(summary: string): string {
+  const out = compactText(summary)
+  if (!out) return ''
+  return out.replace(/^(?:wxid_[A-Za-z0-9_-]{8,}|\d{10,}@openim)\s*:\s*/i, '[成员]: ')
 }
 
 export function formatSessions(
@@ -168,10 +182,7 @@ export function formatSessions(
     const type = classifyChatType(s.username)
     const name = compactText(s.displayName || '') || s.username
     const time = formatTimestamp(s.lastTimestamp || s.sortTimestamp)
-    let summary = compactText(s.summary || '')
-    if (!showId && summary) {
-      summary = summary.replace(/^wxid_[A-Za-z0-9_-]{8,}\s*:\s*/i, '[成员]: ')
-    }
+    const summary = showId ? compactText(s.summary || '') : scrubSessionSummary(s.summary || '')
     return {
       index: idx + 1,
       type,
@@ -304,12 +315,16 @@ export function formatMessages(
   })
 
   const normalized = ordered.map((m) => {
-    const rec = lookupMediaRecord(opts.mediaMap, m)
+    const rec = lookupMediaRecord(opts.mediaMap, m) as (MediaRecord & { extraPaths?: string[] }) | undefined
     const mediaPath = rec
       ? (opts.mediaBaseDir ? join(opts.mediaBaseDir, rec.path) : rec.path)
       : undefined
+    const extraPaths = rec?.extraPaths?.length
+      ? rec.extraPaths.map((p) => (opts.mediaBaseDir ? join(opts.mediaBaseDir, p) : p))
+      : undefined
+    const allPaths = mediaPath ? [mediaPath, ...(extraPaths || [])] : []
     const baseContent = extractMessageContent(m)
-    const content = mediaPath ? `${baseContent} → ${mediaPath}` : baseContent
+    const content = allPaths.length > 0 ? `${baseContent} → ${allPaths.join(' | ')}` : baseContent
     return {
       ...(opts.showIds ? { localId: m.localId, serverId: m.serverId } : {}),
       time: formatTimestamp(m.createTime),
@@ -319,6 +334,7 @@ export function formatMessages(
       type: m.mediaType || `type:${m.localType}`,
       content,
       ...(mediaPath ? { mediaPath } : {}),
+      ...(extraPaths && extraPaths.length > 0 ? { mediaPaths: allPaths } : {}),
     }
   })
 

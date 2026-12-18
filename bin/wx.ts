@@ -1,10 +1,11 @@
 import { execFile, spawnSync } from 'node:child_process'
-import { join } from 'node:path'
+import { existsSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { Command } from 'commander'
 import { chatService } from '../src/services/chatService.js'
 import { configService } from '../src/services/configService.js'
-import { exportService, readMediaManifest, type MediaRecord } from '../src/services/exportService.js'
+import type { MediaRecord } from '../src/services/exportService.js'
 import type { Message } from '../src/types.js'
 import { resolvePackageRoot } from '../src/utils/packageRoot.js'
 import { getPythonCommand } from '../src/utils/python.js'
@@ -12,8 +13,10 @@ import { createPythonProcessEnv } from '../src/utils/pythonProcessEnv.js'
 import { collectBriefing, formatBriefing, type BriefingSourceInput } from '../src/wx/briefing.js'
 import { mapWithConcurrency } from '../src/wx/concurrency.js'
 import { buildContextBlocks, formatContextBlocks, type ContextBlock } from '../src/wx/context.js'
-import { collectDigestSections, formatDigest, type DigestSection } from '../src/wx/digest.js'
+import { attachDigestMedia, collectDigestSections, formatDigest, type DigestSection } from '../src/wx/digest.js'
+import { findChatDocumentByName, formatDocResult, readChatDocument } from '../src/wx/doc.js'
 import {
+  buildTruncationHint,
   classifyChatType,
   formatContacts,
   formatMessages,
@@ -29,15 +32,17 @@ import {
   type WxChatType,
   type WxFormat,
 } from '../src/wx/format.js'
+import { extractWxMedia } from '../src/wx/media.js'
 import { runMirror, type MirrorFormat } from '../src/wx/mirror.js'
 import { runDoctor, runReady, type DoctorReport, type ReadyReport } from '../src/wx/ready.js'
 import type { ChatDataProvider } from '../src/wx/provider.js'
 import { resolveWxTalker, type ResolvedTalker } from '../src/wx/resolver.js'
 import { assertSafeOutputPath, defaultExternalMediaDir, writeSafeOutputFile } from '../src/wx/safety.js'
 import { computeGlobalStats, computeTalkerStats, formatGlobalStats, formatTalkerStats } from '../src/wx/stats.js'
+import { collectVoices, formatVoiceReport } from '../src/wx/voice.js'
 import { runWatch, type WatchSourceEntry } from '../src/wx/watch.js'
 import { cleanWecomSnapshot } from '../src/wecom/bridge.js'
-import { copyMatchedWecomMedia, locateWecomMedia } from '../src/wecom/media.js'
+import { copyMatchedWecomMedia, locateWecomMedia, type WecomMediaHit } from '../src/wecom/media.js'
 import { runWecomDoctor, runWecomReady, type WecomDoctorReport, type WecomReadyReport } from '../src/wecom/ready.js'
 import { cleanWecomSearchIndex } from '../src/wecom/search.js'
 import { wecomService } from '../src/wecom/service.js'
@@ -297,7 +302,7 @@ program
   .name(defaultSrc === 'wecom' ? 'wecom' : (defaultSrc === 'all' ? 'im' : 'wx'))
   .description('AI-Native CLI-First 微信与企业微信本地只读数据引擎')
   .option('--source <src>', '数据源: wechat | wecom | all', defaultSrc)
-  .version('3.0.0-im')
+  .version('3.1.0-im')
 
 program
   .command('doctor')
@@ -513,16 +518,19 @@ program
     emitOutput(formatContacts(contacts, fmt, { showId: Boolean(opts.showId) }), fmt, opts)
   })
 
+const READABLE_DOC_EXT_RE = /\.(?:pdf|docx?|xlsx?|xlsm|pptx?|txt|md|csv|html?)$/i
+
 program
   .command('read <talker>')
-  .description('读取指定会话消息（支持时间范围、正/倒序、提取/定位媒体路径与字数预算）')
+  .description('读取指定或逗号分隔多个会话消息（支持跨微信+企微并发、--with-media 媒体路径与 --extract-files 附件正文）')
   .option('--source <src>', '数据源: wechat | wecom | all')
-  .option('-n, --limit <number>', '最多读取条数', '50')
+  .option('-n, --limit <number>', '每个会话最多读取条数', '50')
   .option('--since <expr>', '起始时间，如 30m / 24h / 7d / 2w / YYYY-MM-DD')
   .option('--until <expr>', '结束时间，如 YYYY-MM-DD / YYYY-MM-DD HH:MM')
   .option('--order <dir>', '排序方向: asc（时间正序）| desc（最新在前）', 'asc')
-  .option('--with-media', '关联本地缓存图片/文档/语音（个人微信批提取；企业微信定位 Cache 明文绝对路径）')
-  .option('--full-images', '配合 --with-media：尝试解密高清原图（仅个人微信）')
+  .option('--with-media', '关联本地缓存图片/文档/语音/视频绝对路径')
+  .option('--extract-files', '顺带读取近期文档附件摘要（PDF/Office/TXT，扫描 PDF 自动标注页数）')
+  .option('--full-images', '配合 --with-media：尝试解码高清原图/WxAM（仅个人微信）')
   .option('--show-ids', '输出每条消息的 localId/serverId')
   .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '12000')
   .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
@@ -551,60 +559,172 @@ program
     }
     await ensureConfigured(src, fmt)
 
-    const { source: resolvedSource, provider, resolved } = await resolveTalkerForSource(talkerInput, src, fmt)
-    const talker = resolved.talker
+    const wantMedia = Boolean(opts.withMedia || opts.extractFiles)
+    const wantExtractFiles = Boolean(opts.extractFiles)
 
-    let messages: Message[] = []
-    if (sinceSec !== undefined && untilSec === undefined && provider.getMessagesWithShards) {
-      const sharded = await provider.getMessagesWithShards(talker, limit, 0, sinceSec)
-      const needsFallback = sharded.messages.length === 0 &&
-        Boolean(sharded.shards?.items?.some((s) => s.reason === 'WINDOW_UNAVAILABLE'))
-      messages = needsFallback
-        ? await provider.getMessagesInRange(talker, limit, sinceSec, undefined)
-        : sharded.messages.filter((m) => m.createTime >= sinceSec!)
-    } else if (sinceSec !== undefined || untilSec !== undefined) {
-      messages = await provider.getMessagesInRange(talker, limit, sinceSec, untilSec)
-    } else {
-      const detailed = await provider.getMessagesDetailed(talker, limit, 0)
-      if (detailed.failure) {
-        failAndExit('READ_FAILED', `${detailed.failure.message}${detailed.failure.detail ? ` (${detailed.failure.detail})` : ''}`, fmt)
+    const fetchOneTalker = async (targetName: string) => {
+      const { source: resolvedSource, provider, resolved } = await resolveTalkerForSource(targetName, src, fmt)
+      const talker = resolved.talker
+
+      let messages: Message[] = []
+      if (sinceSec !== undefined && untilSec === undefined && provider.getMessagesWithShards) {
+        const sharded = await provider.getMessagesWithShards(talker, limit, 0, sinceSec)
+        const needsFallback = sharded.messages.length === 0 &&
+          Boolean(sharded.shards?.items?.some((s) => s.reason === 'WINDOW_UNAVAILABLE'))
+        messages = needsFallback
+          ? await provider.getMessagesInRange(talker, limit, sinceSec, undefined)
+          : sharded.messages.filter((m) => m.createTime >= sinceSec!)
+      } else if (sinceSec !== undefined || untilSec !== undefined) {
+        messages = await provider.getMessagesInRange(talker, limit, sinceSec, untilSec)
+      } else {
+        const detailed = await provider.getMessagesDetailed(talker, limit, 0)
+        if (detailed.failure) {
+          failAndExit('READ_FAILED', `${detailed.failure.message}${detailed.failure.detail ? ` (${detailed.failure.detail})` : ''}`, fmt)
+        }
+        messages = detailed.messages
       }
-      messages = detailed.messages
-    }
 
-    let mediaMap: Record<string, MediaRecord> | undefined
-    let mediaBaseDir: string | undefined
-    if (opts.withMedia && messages.length > 0) {
-      if (resolvedSource === 'wechat') {
-        try {
-          mediaBaseDir = assertSafeOutputPath(
+      let mediaMap: Record<string, MediaRecord> | undefined
+      if (wantMedia && messages.length > 0) {
+        if (resolvedSource === 'wechat') {
+          const mediaDir = assertSafeOutputPath(
             defaultExternalMediaDir(sanitizeFileName(resolved.displayName)),
             { allowGitRepo: Boolean(opts.allowGitRepo) },
           )
-          await exportService.extractMedia(talker, mediaBaseDir, true, { fullImages: Boolean(opts.fullImages) }, limit)
-          mediaMap = readMediaManifest(mediaBaseDir, talker)
-        } catch (e: any) {
-          failAndExit('MEDIA_EXTRACT_FAILED', String(e?.message || e), fmt)
-        }
-      } else {
-        try {
-          const accountRoot = await wecomService.getAccountRoot()
-          const located = locateWecomMedia(accountRoot, messages)
-          mediaMap = located.mediaMap
-        } catch {
-          mediaMap = undefined
+          const extracted = await extractWxMedia({
+            talker,
+            outDir: mediaDir,
+            limit,
+            sinceSec,
+            untilSec,
+            fullImages: Boolean(opts.fullImages),
+          })
+          mediaMap = extracted.mediaMap
+        } else {
+          try {
+            const accountRoot = await wecomService.getAccountRoot()
+            mediaMap = locateWecomMedia(accountRoot, messages).mediaMap
+          } catch {
+            mediaMap = undefined
+          }
         }
       }
+
+      const filePreviews: Array<{ name: string; path: string; summary: string; scanned?: boolean }> = []
+      if (wantExtractFiles && mediaMap) {
+        const docPaths: Array<{ name: string; path: string }> = []
+        const seenDoc = new Set<string>()
+        for (const rec of Object.values(mediaMap)) {
+          const extRec = rec as MediaRecord & { extraPaths?: string[] }
+          for (const p of [rec.path, ...(extRec.extraPaths || [])]) {
+            if (READABLE_DOC_EXT_RE.test(p) && existsSync(p) && !seenDoc.has(p.toLowerCase())) {
+              seenDoc.add(p.toLowerCase())
+              docPaths.push({ name: basename(p), path: p })
+            }
+          }
+        }
+        for (const dp of docPaths.slice(0, 3)) {
+          try {
+            const docRes = await readChatDocument(dp.path, { maxChars: 800 })
+            if (docRes.ok) {
+              const snippet = docRes.scanned
+                ? `[纯扫描PDF, 共${docRes.pages ?? '?'}页；可用 doc "${dp.name}" --render-scanned 渲染识图]`
+                : docRes.text.replace(/\s+/g, ' ').trim().slice(0, 600)
+              filePreviews.push({ name: dp.name, path: dp.path, summary: snippet, scanned: docRes.scanned })
+            }
+          } catch {
+            // ignore individual document failure
+          }
+        }
+      }
+
+      return { resolvedSource, resolved, messages, mediaMap, filePreviews }
     }
 
-    const out = formatMessages(resolved.displayName, messages, fmt, {
-      maxChars,
-      order: order as 'asc' | 'desc',
-      mediaMap,
-      mediaBaseDir,
-      showIds: Boolean(opts.showIds),
+    const parts = talkerInput.includes(',')
+      ? talkerInput.split(',').map((s) => s.trim()).filter(Boolean)
+      : [talkerInput]
+
+    if (parts.length <= 1) {
+      try {
+        const one = await fetchOneTalker(talkerInput)
+        let out = formatMessages(one.resolved.displayName, one.messages, fmt, {
+          maxChars,
+          order: order as 'asc' | 'desc',
+          mediaMap: one.mediaMap,
+          showIds: Boolean(opts.showIds),
+        })
+        if (one.filePreviews.length > 0 && (fmt === 'text' || fmt === 'md')) {
+          const header = fmt === 'md' ? '\n\n### 附件正文摘录' : '\n--- 附件正文摘录 ---'
+          const lines = one.filePreviews.map((fp) => `  [${fp.name}] ${fp.summary}`)
+          out += `${header}\n${lines.join('\n')}`
+        }
+        emitOutput(out, fmt, opts)
+      } catch (e: any) {
+        failAndExit('MEDIA_EXTRACT_FAILED', String(e?.message || e), fmt)
+      }
+      return
+    }
+
+    const results = await mapWithConcurrency(parts, 4, async (target) => fetchOneTalker(target))
+    if (fmt === 'json') {
+      const payload = {
+        success: true,
+        multi: true,
+        count: results.length,
+        sections: results.map((r) => ({
+          source: r.resolvedSource,
+          talker: r.resolved.displayName,
+          data: JSON.parse(formatMessages(r.resolved.displayName, r.messages, 'json', {
+            maxChars: 0,
+            order: order as 'asc' | 'desc',
+            mediaMap: r.mediaMap,
+            showIds: Boolean(opts.showIds),
+          })),
+          ...(r.filePreviews.length > 0 ? { filePreviews: r.filePreviews } : {}),
+        })),
+      }
+      emitOutput(JSON.stringify(payload, null, 2), fmt, opts)
+      return
+    }
+    if (fmt === 'jsonl') {
+      const lines = results.map((r) => JSON.stringify({
+        source: r.resolvedSource,
+        talker: r.resolved.displayName,
+        messages: JSON.parse(formatMessages(r.resolved.displayName, r.messages, 'json', {
+          maxChars: 0,
+          order: order as 'asc' | 'desc',
+          mediaMap: r.mediaMap,
+          showIds: Boolean(opts.showIds),
+        })).messages,
+      }))
+      emitOutput(lines.join('\n'), fmt, opts)
+      return
+    }
+
+    const perSectionBudget = maxChars > 0 ? Math.max(600, Math.floor(maxChars / results.length) - 80) : 0
+    const blocks = results.map((r) => {
+      const srcTag = r.resolvedSource === 'wecom' ? '企微' : '微信'
+      const body = formatMessages(r.resolved.displayName, r.messages, fmt, {
+        maxChars: perSectionBudget,
+        order: order as 'asc' | 'desc',
+        mediaMap: r.mediaMap,
+        showIds: Boolean(opts.showIds),
+      })
+      const extra = r.filePreviews.length > 0
+        ? `\n${r.filePreviews.map((fp) => `  [附件:${fp.name}] ${fp.summary}`).join('\n')}`
+        : ''
+      const title = fmt === 'md'
+        ? `### [${srcTag}] ${r.resolved.displayName} (${r.messages.length} 条)`
+        : `=== [${srcTag}] ${r.resolved.displayName} (${r.messages.length} 条) ===`
+      return `${title}\n${body}${extra}`
     })
-    emitOutput(out, fmt, opts)
+    let combined = blocks.join('\n\n')
+    if (maxChars > 0 && combined.length > maxChars) {
+      const clipped = combined.slice(0, Math.max(200, maxChars - 120)).replace(/\n[^\n]*$/, '')
+      combined = `${clipped}\n${buildTruncationHint(results.length, results.length, clipped.length)}`
+    }
+    emitOutput(combined, fmt, opts)
   })
 
 program
@@ -750,6 +870,7 @@ program
   .option('--chats <list>', '仅聚合指定会话（显示名或 ID 子串，逗号分隔）')
   .option('--max-sessions <number>', '最多聚合会话数', '15')
   .option('--max-per-chat <number>', '每个会话最多提取条数', '30')
+  .option('--with-media', '为聚合中的图片/文件/语音补充本地绝对路径（企微定位 Cache，微信批解密）')
   .option('--show-id', '显示会话原始 ID')
   .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '20000')
   .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
@@ -793,20 +914,23 @@ program
         for (const group of perSource) {
           const prefix = sourcePrefix(group.source)
           for (const sec of group.sections) {
-            sections.push({ ...sec, chat: `${prefix}${sec.chat}` })
+            sections.push({ ...sec, source: group.source, chat: `${prefix}${sec.chat}` })
           }
         }
         sections.sort((a, b) => b.lastTimestamp - a.lastTimestamp)
         sections = sections.slice(0, maxSessions)
       } else {
-        sections = await collectDigestSections({
+        sections = (await collectDigestSections({
           sinceSec,
           untilSec,
           type: chatType,
           chats,
           maxSessions,
           maxPerChat,
-        }, getProvider(src))
+        }, getProvider(src))).map((sec) => ({ ...sec, source: src }))
+      }
+      if (opts.withMedia && sections.length > 0) {
+        await attachDigestMedia(sections, src === 'wecom' ? 'wecom' : 'wechat', { sinceSec, untilSec })
       }
       const rendered = formatDigest(sections, fmt, {
         maxChars,
@@ -977,10 +1101,11 @@ program
 
 program
   .command('media <talker>')
-  .description('提取或定位指定会话的媒体（个人微信解密导出；企业微信定位 Cache 明文路径）')
+  .description('提取或定位指定会话的媒体（个人微信 `.dat`/文件/视频/语音；企微 `CacheMapping` + Cache 明文路径）')
   .option('--source <src>', '数据源: wechat | wecom | all')
   .option('-n, --limit <number>', '扫描最近多少条消息的媒体', '100')
-  .option('--full-images', '尝试解密高清原图（仅个人微信）')
+  .option('--types <list>', '仅筛选媒体类型，如 image,file,video,voice', 'image,file,video,voice')
+  .option('--full-images', '尝试解密高清原图/WxAM（仅个人微信）')
   .option('--out <dir>', '外部输出目录（企微省略时直接返回原始 Cache 绝对路径）')
   .option('--allow-git-repo', '显式允许写入 Git 仓库')
   .option('--format <fmt>', '输出格式: text | json', 'text')
@@ -988,6 +1113,10 @@ program
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
     const limit = parseIntArg(opts.limit, 'limit', 1, 5000, fmt)
+    const typesList = String(opts.types || 'image,file,video,voice')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter((s): s is 'image' | 'file' | 'video' | 'voice' => ['image', 'file', 'video', 'voice'].includes(s))
     await ensureConfigured(src, fmt)
 
     const { source: resolvedSrc, resolved } = await resolveTalkerForSource(talkerInput, src, fmt)
@@ -1001,12 +1130,13 @@ program
         failAndExit('MEDIA_LOCATE_FAILED', String(e?.message || e), fmt)
       }
       const located = locateWecomMedia(accountRoot, messages)
-      let finalItems: Array<{ localId: number; createTime: number; kind: string; name?: string; path: string; sizeBytes: number; matchedBy: string; copiedPath?: string }> = located.items
+      let finalItems: Array<WecomMediaHit & { copiedPath?: string }> =
+        typesList.length > 0 ? located.items.filter((it) => typesList.includes(it.kind as any)) : located.items
       let outDir: string | undefined
-      if (opts.out && located.items.length > 0) {
+      if (opts.out && finalItems.length > 0) {
         try {
           outDir = assertSafeOutputPath(String(opts.out), { allowGitRepo: Boolean(opts.allowGitRepo) })
-          finalItems = copyMatchedWecomMedia(located.items, outDir)
+          finalItems = copyMatchedWecomMedia(finalItems, outDir)
         } catch (e: any) {
           failAndExit('UNSAFE_OUTPUT_PATH', String(e?.message || e), fmt)
         }
@@ -1039,24 +1169,19 @@ program
       failAndExit('UNSAFE_OUTPUT_PATH', String(e?.message || e), fmt)
     }
 
-    const res = await exportService.extractMedia(
-      resolved.talker,
-      targetDir,
-      true,
-      { fullImages: Boolean(opts.fullImages) },
-      limit,
-    )
-    if (!res.success) {
-      failAndExit('MEDIA_EXTRACT_FAILED', res.error || '媒体提取失败', fmt)
+    let res
+    try {
+      res = await extractWxMedia({
+        talker: resolved.talker,
+        outDir: targetDir,
+        limit,
+        fullImages: Boolean(opts.fullImages),
+        copyFiles: Boolean(opts.out),
+        types: typesList.length > 0 ? typesList : undefined,
+      })
+    } catch (e: any) {
+      failAndExit('MEDIA_EXTRACT_FAILED', String(e?.message || e), fmt)
     }
-
-    const manifest = readMediaManifest(targetDir, resolved.talker)
-    const items = Object.entries(manifest).map(([key, rec]) => ({
-      key,
-      kind: rec.kind,
-      ...(rec.name ? { name: rec.name } : {}),
-      path: join(targetDir, rec.path),
-    }))
 
     if (fmt === 'json' || fmt === 'jsonl') {
       console.log(JSON.stringify({
@@ -1064,18 +1189,20 @@ program
         source: 'wechat',
         talker: resolved.displayName,
         outDir: targetDir,
-        count: items.length,
-        items,
+        count: res.items.length,
+        items: res.items,
       }, null, 2))
       return
     }
 
-    if (items.length === 0) {
-      console.log(`[${resolved.displayName}] 最近 ${limit} 条消息中未发现可提取本地媒体（输出目录: ${targetDir}）`)
+    if (res.items.length === 0) {
+      console.log(`[微信:${resolved.displayName}] 最近 ${limit} 条消息中未发现可提取本地媒体（输出目录: ${targetDir}）`)
       return
     }
-    const lines = items.map((it, i) => `${String(i + 1).padStart(2)}. [${it.kind}] ${it.name ? `${it.name} -> ` : ''}${it.path}`)
-    console.log(`[${resolved.displayName}] 已提取 ${items.length} 项媒体 (${targetDir}):\n${lines.join('\n')}`)
+    const lines = res.items.map((it, i) =>
+      `${String(i + 1).padStart(2)}. [${it.kind}] ${it.name ? `${it.name} -> ` : ''}${it.path || ''}${it.transcript ? ` [原生转文字: ${it.transcript}]` : ''}${it.matchedBy ? ` (${it.matchedBy})` : ''}`,
+    )
+    console.log(`[微信:${resolved.displayName}] 已提取 ${res.items.length} 项媒体 (${targetDir}):\n${lines.join('\n')}`)
   })
 
 program
@@ -1279,6 +1406,89 @@ program
     } else {
       console.log('clean (wechat): 个人微信按库直读，无企业微信类临时解密快照需要清理')
     }
+  })
+
+program
+  .command('doc <target>')
+  .description('按文件名模糊定位或按路径直接提取聊天附件正文（PDF/Word/Excel/PPT/Markdown，扫描 PDF 支持渲染页图）')
+  .option('--source <src>', '数据源: wechat | wecom | all')
+  .option('--max-chars <number>', '输出最大字符数', '12000')
+  .option('--render-scanned', '若检测到纯扫描图片 PDF，自动渲染 PNG 页图到外部缓存目录供视觉读取')
+  .option('--max-pages <number>', '扫描 PDF 最多渲染页数', '3')
+  .option('--format <fmt>', '输出格式: text | md | json', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action(async (target: string, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const src = resolveSource(opts.source, fmt)
+    const maxChars = parseIntArg(opts.maxChars, 'max-chars', 100, 500_000, fmt)
+    const maxPages = parseIntArg(opts.maxPages, 'max-pages', 1, 20, fmt)
+
+    let targetPath = target
+    let candidates: Array<{ source: 'wechat' | 'wecom'; name: string; path: string; mtimeMs: number }> = []
+    if (!existsSync(targetPath)) {
+      candidates = await findChatDocumentByName(target, src)
+      if (candidates.length === 0) {
+        failAndExit('DOC_NOT_FOUND', `未在本地聊天文件目录找到匹配 "${target}" 的文档`, fmt)
+      }
+      targetPath = candidates[0].path
+    }
+
+    const renderDir = opts.renderScanned
+      ? assertSafeOutputPath(defaultExternalMediaDir('scanned-pdf'), { allowGitRepo: Boolean(opts.allowGitRepo) })
+      : undefined
+    const doc = await readChatDocument(targetPath, {
+      maxChars,
+      renderScannedDir: renderDir,
+      maxPages,
+    })
+    if (!doc.ok) {
+      failAndExit('DOC_READ_FAILED', doc.error || '文档解析失败', fmt)
+    }
+    emitOutput(formatDocResult(doc, fmt, candidates), fmt, opts)
+  })
+
+program
+  .command('voice <talker>')
+  .description('集中读取或转录指定会话的语音消息（支持企微 msg_voice2text 与微信 4.x 原生转文字 + .silk/.opus 路径）')
+  .option('--source <src>', '数据源: wechat | wecom | all')
+  .option('-n, --limit <number>', '扫描最近多少条消息', '100')
+  .option('--since <expr>', '起始时间，如 24h / 7d / YYYY-MM-DD')
+  .option('--until <expr>', '结束时间')
+  .option('--transcribe', '对无原生文字的语音尝试本地离线 ASR（若缺 pilk/faster-whisper 则自动提示）')
+  .option('--model <name>', '离线 Whisper 模型名或本地目录', 'small')
+  .option('--max-chars <number>', '输出最大字符数', '12000')
+  .option('--format <fmt>', '输出格式: text | md | json', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action(async (talkerInput: string, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const src = resolveSource(opts.source, fmt)
+    const limit = parseIntArg(opts.limit, 'limit', 1, 5000, fmt)
+    const maxChars = parseIntArg(opts.maxChars, 'max-chars', 0, 500_000, fmt)
+    let sinceSec: number | undefined
+    let untilSec: number | undefined
+    try {
+      if (opts.since) sinceSec = parseSinceToTimestamp(String(opts.since))
+      if (opts.until) untilSec = parseUntilToTimestamp(String(opts.until))
+    } catch (e: any) {
+      failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+    }
+    await ensureConfigured(src, fmt)
+
+    const { source: resolvedSource, provider, resolved } = await resolveTalkerForSource(talkerInput, src, fmt)
+    const report = await collectVoices({
+      source: resolvedSource,
+      talker: resolved.talker,
+      displayName: resolved.displayName,
+      provider,
+      limit,
+      sinceSec,
+      untilSec,
+      transcribe: Boolean(opts.transcribe),
+      model: opts.model ? String(opts.model) : undefined,
+    })
+    emitOutput(formatVoiceReport(report, fmt, maxChars), fmt, opts)
   })
 
 program

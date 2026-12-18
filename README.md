@@ -1,6 +1,6 @@
-# agent-wechat-flow（CLI-First 微信 & 企业微信本地只读数据引擎 v3.0）
+# agent-wechat-flow（CLI-First 微信 & 企业微信本地只读数据引擎 v3.1）
 
-> 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**、**企业微信（`wecom` / `wx --source wecom`）**与**跨平台双源聚合（`im` / `--source all`）**本地只读查询——无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、上下文检索（`grep -C`）、多会话日报聚合（`digest`）、高密决策简报（`briefing`）、实时只读流监听（`watch`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取/定位（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
+> 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**、**企业微信（`wecom` / `wx --source wecom`）**与**跨平台双源聚合（`im` / `--source all`）**本地只读查询——无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、并发多群读取（`im read "群A,群B"`）、多模态提取（`--with-media` / `doc` PDF与Office正文 + 扫描件PNG渲染 / `voice` 语音转文字汇总）、上下文检索（`grep -C`）、多会话日报聚合（`digest`）、高密决策简报（`briefing`）、实时只读流监听（`watch`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取/定位（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
 
 ## Windows 3 步快速上手
 

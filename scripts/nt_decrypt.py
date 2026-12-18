@@ -1689,6 +1689,84 @@ def non_text_display(local_type, raw):
     return '[未识别的消息类型 %d]' % lt
 
 
+def _pb_read_varint(buf, offset):
+    val = 0
+    shift = 0
+    n = len(buf)
+    for _ in range(10):
+        if offset >= n:
+            return None, offset
+        b = buf[offset]
+        offset += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, offset
+        shift += 7
+    return None, offset
+
+
+def _pb_iter_fields(buf):
+    offset = 0
+    n = len(buf)
+    fields = []
+    while offset < n:
+        tag, offset = _pb_read_varint(buf, offset)
+        if tag is None:
+            return None
+        field = tag >> 3
+        wire = tag & 7
+        if field <= 0:
+            return None
+        if wire == 0:
+            v, offset = _pb_read_varint(buf, offset)
+            if v is None:
+                return None
+            fields.append((field, wire, v))
+        elif wire == 1:
+            if offset + 8 > n:
+                return None
+            offset += 8
+        elif wire == 2:
+            ln, offset = _pb_read_varint(buf, offset)
+            if ln is None or ln < 0 or offset + ln > n:
+                return None
+            fields.append((field, wire, buf[offset:offset + ln]))
+            offset += ln
+        elif wire == 5:
+            if offset + 4 > n:
+                return None
+            offset += 4
+        else:
+            return None
+    return fields
+
+
+def _extract_wx_voice_text(packed_info):
+    """提取微信 4.x packed_info_data (protobuf f5 -> f2) 内原生语音转文字结果。"""
+    if not packed_info:
+        return None
+    raw = bytes(packed_info) if isinstance(packed_info, (bytes, bytearray, memoryview)) else None
+    if not raw or len(raw) < 4:
+        return None
+    fields = _pb_iter_fields(raw)
+    if not fields:
+        return None
+    for fnum, wire, val in fields:
+        if fnum == 5 and wire == 2 and isinstance(val, (bytes, bytearray)):
+            inner = _pb_iter_fields(val)
+            if not inner:
+                continue
+            for ifnum, iwire, ival in inner:
+                if ifnum == 2 and iwire == 2 and isinstance(ival, (bytes, bytearray)):
+                    try:
+                        txt = bytes(ival).decode('utf-8', 'strict').strip()
+                        if txt:
+                            return txt
+                    except UnicodeDecodeError:
+                        pass
+    return None
+
+
 def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
     """One message row -> the CLI's message shape.
 
@@ -1740,8 +1818,11 @@ def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
     # 非文本消息（图片/表情/文件/引用/撤回/红包…）在过去得到的是**空串**：它们的内容是
     # JSON 里不是 str 的 BLOB，上面那行会把它置空。现在它们走 `non_text_display`，
     # 至少拿到 `[图片]`，多数还能带上文件名、被引用的原文或"谁撤回了一条消息"。
+    voice_text = _extract_wx_voice_text(row.get('packed_info_data')) if local_type == 34 else None
     if content:
         display = _strip_group_speaker(content, set(sender_id_map.values())) if is_group else content
+    elif voice_text:
+        display = f'[语音转文字] {voice_text}'
     else:
         display = non_text_display(local_type, raw_content)
 
@@ -1749,8 +1830,10 @@ def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
     # 下面那个 200 字上限会把长回复再切一刀，正好越线的就是本机最长的那条（208 字），
     # 于是"放宽了 60 字上限"仍然看不到后半段（issue #22）。正文的长度已经在
     # `non_text_display` 里由 REPLY_CLIP / QUOTE_CLIP 管住，这里不再套第二个上限。
-    carries_body = (int(local_type or 0) & 0xFFFFFFFF == APPMSG_SUBTYPE
-                    and int(local_type or 0) >> 32 == 57)
+    carries_body = (
+        (int(local_type or 0) & 0xFFFFFFFF == APPMSG_SUBTYPE and int(local_type or 0) >> 32 == 57)
+        or (local_type == 34 and bool(voice_text))
+    )
 
     return {
         "localId": row.get('local_id') or 0,
@@ -1764,7 +1847,7 @@ def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
         "rawContent": content,
         # 文本不截断：末尾的 `@所有人` 一类关键词正是下游筛选要用的，截掉等于静默漏消息
         # （issue #12）。非文本仍保留 200 字的展示上限——它们是标签和标题，不是正文；
-        # 但**带正文的那一类（57 引用回复）不在此列**，见上面 `carries_body`。
+        # 但**带正文的那一类（57 引用回复、语音转文字）不在此列**，见上面 `carries_body`。
         "parsedContent": display if (local_type == 1 or carries_body) else display[:200],
     }
 
@@ -1849,8 +1932,11 @@ def get_messages(conns, talker, limit=100, offset=0, name_map=None, own_wxid=Non
 
             order = [col for col in MESSAGE_ANCHOR_COLUMNS
                      if col in available]
+            query_cols = list(selected)
+            if 'packed_info_data' in available and 'packed_info_data' not in query_cols:
+                query_cols.append('packed_info_data')
             sql = 'SELECT %s FROM "%s"' % (
-                ', '.join('"%s"' % col for col in selected), msg_table)
+                ', '.join('"%s"' % col for col in query_cols), msg_table)
             params = []
             clauses = []
             if from_time is not None:
@@ -1870,7 +1956,7 @@ def get_messages(conns, talker, limit=100, offset=0, name_map=None, own_wxid=Non
             # so position no longer identifies a column. Built here rather than
             # via row_factory, which every other reader sharing these
             # connections would inherit.
-            rows = [dict(zip(selected, values)) for values in c.fetchall()]
+            rows = [dict(zip(query_cols, values)) for values in c.fetchall()]
 
             # Sender ids are rowids, so the map has to come from the same
             # shard. Absent, it costs sender names and nothing else, so it is

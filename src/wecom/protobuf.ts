@@ -121,7 +121,69 @@ function isMobileCachePath(value: string): boolean {
 }
 
 function isWeworkImageCdnUrl(value: string): boolean {
-  return /^https?:\/\/wework\.qpic\.cn\//i.test(value.trim())
+  const s = value.trim()
+  return (
+    /^https?:\/\/wework\.qpic\.cn\//i.test(s) ||
+    /^https?:\/\/wwcdn\.weixin\.qq\.com\/node\/wework\/images\//i.test(s)
+  )
+}
+
+function isMediaFileNameCandidate(value: string): string | null {
+  const s = value.trim()
+  if (!s || s.startsWith('http://') || s.startsWith('https://') || isMobileCachePath(s)) return null
+  const base = s.replace(/\\/g, '/').split('/').pop()?.trim() || ''
+  if (!base || base.length > 180) return null
+  if (/\.(?:png|jpe?g|gif|webp|bmp|heic|pdf|docx?|xlsx?|xlsm|pptx?|csv|txt|md|zip|rar|7z|dwg|mp4|mov|avi|mkv|m4v|aac|mp3|silk|opus|wav)$/i.test(base)) {
+    return cleanReadableText(base)
+  }
+  return null
+}
+
+function extractEmbeddedMediaRefs(raw: Uint8Array): {
+  fileIds: string[]
+  md5Hints: string[]
+  mediaFileNames: string[]
+} {
+  const fileIds: string[] = []
+  const md5Hints: string[] = []
+  const mediaFileNames: string[] = []
+  const seenFile = new Set<string>()
+  const seenMd5 = new Set<string>()
+  const seenName = new Set<string>()
+
+  const walk = (buf: Uint8Array, depth: number) => {
+    if (!buf || buf.length === 0 || depth > 5) return
+    const fields = parseProtobufFields(buf)
+    if (!fields) return
+    for (const f of fields) {
+      if (f.wireType !== 2) continue
+      const s = tryUtf8Strict(f.bytes)?.trim()
+      if (s) {
+        if ((/^30[0-9a-fA-F]{40,}$/.test(s) || /^\*1\*[A-Za-z0-9+/=_-]{16,}/.test(s)) && !seenFile.has(s)) {
+          seenFile.add(s)
+          fileIds.push(s)
+          continue
+        }
+        if (/^[0-9a-fA-F]{32}$/.test(s)) {
+          const low = s.toLowerCase()
+          if (!seenMd5.has(low)) {
+            seenMd5.add(low)
+            md5Hints.push(low)
+          }
+          continue
+        }
+        const fname = isMediaFileNameCandidate(s)
+        if (fname && !seenName.has(fname.toLowerCase())) {
+          seenName.add(fname.toLowerCase())
+          mediaFileNames.push(fname)
+          continue
+        }
+      }
+      walk(f.bytes, depth + 1)
+    }
+  }
+  walk(raw, 0)
+  return { fileIds, md5Hints, mediaFileNames }
 }
 
 /**
@@ -153,7 +215,8 @@ export function summarizeEmbeddedCardJson(rawJson: string): string | null {
   pushStr(obj.card_desc?.title)
   pushStr(obj.card_desc?.desc)
   pushStr(obj.source_icon_desc?.desc)
-  pushStr(obj.card_title)
+  pushStr(typeof obj.card_title === 'string' ? obj.card_title : obj.card_title?.title)
+  pushStr(obj.card_title?.sub_title)
   pushStr(obj.title)
   pushStr(obj.title_span?.text || obj.title_span)
   pushStr(obj.sub_title)
@@ -162,6 +225,17 @@ export function summarizeEmbeddedCardJson(rawJson: string): string | null {
   pushStr(obj.text)
   pushStr(obj.content)
   pushStr(obj.description || obj.desc)
+
+  if (Array.isArray(obj.detail_list)) {
+    for (const item of obj.detail_list.slice(0, 4)) {
+      if (item && typeof item === 'object') {
+        const k = cleanReadableText(String(item.title || ''))
+        const v = cleanReadableText(String(item.sub_title || item.desc || ''))
+        if (k && v) pushStr(`${k}${k.endsWith('：') || k.endsWith(':') ? '' : ':'}${v}`)
+        else if (k || v) pushStr(k || v)
+      }
+    }
+  }
 
   if (Array.isArray(obj.horizontal_content_list)) {
     for (const item of obj.horizontal_content_list.slice(0, 3)) {
@@ -175,7 +249,7 @@ export function summarizeEmbeddedCardJson(rawJson: string): string | null {
   }
 
   if (parts.length === 0) return null
-  return parts.slice(0, 3).join(' · ')
+  return parts.slice(0, 5).join(' · ')
 }
 
 function normalizeMetadataSegment(rawVal: string): string | null {
@@ -184,6 +258,14 @@ function normalizeMetadataSegment(rawVal: string): string | null {
   if (s.startsWith('{') && s.endsWith('}')) {
     const summarized = summarizeEmbeddedCardJson(s)
     if (summarized) return `[卡片] ${summarized}`
+    try {
+      const parsed = JSON.parse(s)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return '[卡片消息]'
+      }
+    } catch {
+      // not valid json; treat as text
+    }
   }
   return cleanReadableText(s)
 }
@@ -267,6 +349,8 @@ export interface DecodedWecomPayload {
   text?: string
   mediaType?: string
   mediaFileName?: string
+  mediaFileNames?: string[]
+  fileIds?: string[]
   appTitle?: string
   appDescription?: string
   appUrl?: string
@@ -295,12 +379,15 @@ export function decodeWecomMessagePayload(
     const fields = parseProtobufFields(raw)
     if (fields) {
       let name: string | undefined
+      let fileId: string | undefined
       const hints: string[] = []
       for (const f of fields) {
         if (f.wireType !== 2) continue
-        const s = tryUtf8Strict(f.bytes)
+        const s = tryUtf8Strict(f.bytes)?.trim()
         if (!s) continue
-        if (t === '14' && f.field === 2) {
+        if (f.field === 1 && (/^30[0-9a-fA-F]{20,}$/.test(s) || /^\*1\*[A-Za-z0-9+/=_-]{12,}/.test(s))) {
+          fileId = s
+        } else if (t === '14' && f.field === 2) {
           const base = s.replace(/\\/g, '/').split('/').pop() || ''
           name = cleanReadableText(base) || undefined
         } else if (
@@ -314,6 +401,7 @@ export function decodeWecomMessagePayload(
       return {
         mediaType: '图片',
         mediaFileName: name,
+        fileIds: fileId ? [fileId] : undefined,
         mediaHints: hints.length > 0 ? [...new Set(hints)] : undefined,
         text: name ? `[图片: ${name}]` : '[图片]',
       }
@@ -321,12 +409,21 @@ export function decodeWecomMessagePayload(
     return { mediaType: '图片', text: '[图片]' }
   }
 
-  // Composite / multi-image (4)
-  if (t === '4') {
+  // Composite / multi-image (4) & mixed/quoted rich message (123)
+  if (t === '4' || t === '123') {
     const meta = decodeWecomMetadataBody(raw)
+    const refs = extractEmbeddedMediaRefs(raw)
+    const hasRefs = refs.fileIds.length > 0 || refs.md5Hints.length > 0 || refs.mediaFileNames.length > 0
     return {
-      mediaType: '图片',
-      text: meta ? `[复合图片/图文] ${meta}` : '[图文/复合消息]',
+      ...(t === '4' || hasRefs ? { mediaType: '图片' } : {}),
+      ...(refs.mediaFileNames.length > 0
+        ? { mediaFileName: refs.mediaFileNames[0], mediaFileNames: refs.mediaFileNames }
+        : {}),
+      ...(refs.fileIds.length > 0 ? { fileIds: refs.fileIds } : {}),
+      ...(refs.md5Hints.length > 0 ? { mediaHints: refs.md5Hints } : {}),
+      text: meta
+        ? (t === '4' ? `[复合图片/图文] ${meta}` : meta)
+        : (t === '4' ? '[图文/复合消息]' : '[复合消息]'),
     }
   }
 
@@ -335,10 +432,16 @@ export function decodeWecomMessagePayload(
     const fields = parseProtobufFields(raw)
     if (fields) {
       let name: string | undefined
+      let fileId: string | undefined
       let size: number | undefined
       let md5: string | undefined
       for (const f of fields) {
-        if (f.field === 2 && f.wireType === 2) {
+        if (f.field === 1 && f.wireType === 2) {
+          const s = tryUtf8Strict(f.bytes)?.trim()
+          if (s && (/^30[0-9a-fA-F]{20,}$/.test(s) || /^\*1\*[A-Za-z0-9+/=_-]{12,}/.test(s))) {
+            fileId = s
+          }
+        } else if (f.field === 2 && f.wireType === 2) {
           const s = tryUtf8Strict(f.bytes)
           if (s) name = cleanReadableText(s) || undefined
         } else if (f.field === 4 && f.wireType === 0) {
@@ -348,14 +451,15 @@ export function decodeWecomMessagePayload(
           if (s && /^[0-9a-fA-F]{32}$/.test(s)) md5 = s.toLowerCase()
         }
       }
-      if (name) {
+      if (name || fileId) {
         return {
           mediaType: '文件',
           mediaFileName: name,
+          fileIds: fileId ? [fileId] : undefined,
           size,
           md5,
           mediaHints: md5 ? [md5] : undefined,
-          text: `[文件: ${name}]`,
+          text: name ? `[文件: ${name}]` : '[文件]',
         }
       }
     }
@@ -365,17 +469,27 @@ export function decodeWecomMessagePayload(
   if (t === '16') {
     const transcript = voiceText ? cleanReadableText(voiceText) : null
     const fields = parseProtobufFields(raw)
+    let fileId: string | undefined
+    let fname: string | undefined
     let md5: string | undefined
     if (fields) {
       for (const f of fields) {
-        if (f.field === 10 && f.wireType === 2) {
-          const s = tryUtf8Strict(f.bytes)
-          if (s && /^[0-9a-fA-F]{32}$/.test(s)) md5 = s.toLowerCase()
+        if (f.wireType !== 2) continue
+        const s = tryUtf8Strict(f.bytes)?.trim()
+        if (!s) continue
+        if (f.field === 1 && (/^30[0-9a-fA-F]{20,}$/.test(s) || /^\*1\*[A-Za-z0-9+/=_-]{12,}/.test(s))) {
+          fileId = s
+        } else if (f.field === 2 && /\.silk$/i.test(s)) {
+          fname = cleanReadableText(s) || undefined
+        } else if ((f.field === 8 || f.field === 10) && /^[0-9a-fA-F]{32}$/.test(s)) {
+          md5 = s.toLowerCase()
         }
       }
     }
     return {
       mediaType: '语音',
+      mediaFileName: fname,
+      fileIds: fileId ? [fileId] : undefined,
       md5,
       mediaHints: md5 ? [md5] : undefined,
       text: transcript ? `[语音转文字] ${transcript}` : '[语音]',
@@ -384,6 +498,7 @@ export function decodeWecomMessagePayload(
 
   // Video (23, 43)
   if (t === '23' || t === '43') {
+    const refs = extractEmbeddedMediaRefs(raw)
     const rawVals = decodeWecomValues(raw)
     let baseName: string | undefined
     for (const v of rawVals) {
@@ -398,6 +513,8 @@ export function decodeWecomMessagePayload(
     return {
       mediaType: '视频',
       mediaFileName: baseName,
+      fileIds: refs.fileIds.length > 0 ? refs.fileIds : undefined,
+      mediaHints: refs.md5Hints.length > 0 ? refs.md5Hints : undefined,
       text: baseName ? `[视频: ${baseName}]` : '[视频]',
     }
   }
@@ -406,9 +523,7 @@ export function decodeWecomMessagePayload(
   const asText = tryUtf8Strict(raw)
   if (asText && asText.trimStart().startsWith('{')) {
     const summary = summarizeEmbeddedCardJson(asText)
-    if (summary) {
-      return { appTitle: summary, text: `[卡片] ${summary}` }
-    }
+    return { appTitle: summary || '卡片消息', text: summary ? `[卡片] ${summary}` : '[卡片消息]' }
   }
 
   if (t === '2' || t === '0' || t === '1') {
