@@ -4,10 +4,13 @@
   "description": "让 AI 读懂你的微信 — 公众号日报·聊天导出·知识库搜索·MCP Server",
   "type": "module",
   "bin": {
+    "wx": "wx.cjs",
+    "agent-wechat": "wx.cjs",
     "weflow-cli": "cli.cjs",
     "weflow-mcp": "mcp-entry.mjs"
   },
   "files": [
+    "wx.cjs",
     "cli.cjs",
     "mcp-entry.mjs",
     "dist/",
@@ -51,7 +54,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zhuobichen/weflow-cli.git"
+    "url": "git+https://github.com/linxi27667/agent-wechat-flow.git"
   },
   "scripts": {
     "build": "tsc",

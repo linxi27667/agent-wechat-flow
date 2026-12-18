@@ -1,3 +1,18 @@
+# agent-wechat-flow（CLI-First 微信本地只读数据引擎）
+
+> 本仓库基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli)（[MIT License](./LICENSE)）进行 AI-Native 二次开发：去除了对 MCP 常驻加载的强依赖，提供零噪声全局命令 `wx` / `agent-wechat`、一键自愈（`wx ready`）、紧凑纯文本/Markdown/JSONL 输出以及配套跨 Agent `SKILL.md`，同时保留 `wx raw` 对原版全部命令的向下兼容。
+
+```powershell
+wx ready                                  # 一键补齐 venv / 扫描内存取钥 / 建全文索引
+wx doctor                                 # 只读体检（输出已脱敏）
+wx ls -n 20 --type group                  # 列出最近群聊会话
+wx read "联系人或群名" --since 24h        # 按时间正序读紧凑聊天记录（自动预算截断）
+wx grep "关键词" --since 7d --with-text   # 跨全部本地分片毫秒搜索
+wx raw export "联系人" md                 # 透传调用原版完整命令
+```
+
+---
+
 <div align="center">
 
   <p>

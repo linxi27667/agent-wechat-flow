@@ -7,7 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { mergeKeyMap, ntPathsFromScan } from '../src/utils/keyMapMerge.js'
+import { mergeKeyMap, ntPathsFromScan, deriveDbRootFromStorage } from '../src/utils/keyMapMerge.js'
 
 const SALT_A = 'aa'.repeat(16)
 const SALT_B = 'bb'.repeat(16)
@@ -74,4 +74,46 @@ test('无扫描路径又无 wxid：推不出就留空（不瞎填）', () => {
   const fill = ntPathsFromScan({}, { dbPath: STORAGE }, existsSet([MSG, CONTACT]), joinPosix)
   assert.equal(fill.ntDbPath, undefined)
   assert.equal(fill.wxid, undefined)
+  assert.equal(fill.dbPath, undefined)
+})
+
+test('全新机器 dbPath 为空：从 dbStorage 自动推导 POSIX/Windows 数据根 dbPath', () => {
+  const fillPosix = ntPathsFromScan(
+    { dbStorage: STORAGE, messageDb: MSG, wxid: 'wxid_x' },
+    {},
+    existsSet([MSG, CONTACT]),
+    joinPosix,
+  )
+  assert.equal(fillPosix.dbPath, '/data')
+  assert.equal(fillPosix.wxid, 'wxid_x')
+  assert.equal(fillPosix.ntDbPath, MSG)
+  assert.equal(fillPosix.contactDbPath, CONTACT)
+
+  const winRoot = 'C:\\Users\\alice\\Documents\\xwechat_files'
+  const winStorage = `${winRoot}\\wxid_abc\\db_storage`
+  const winMsg = `${winStorage}\\message\\message_0.db`
+  const winContact = `${winStorage}\\contact\\contact.db`
+  const fillWin = ntPathsFromScan(
+    { dbStorage: winStorage, messageDb: winMsg, wxid: 'wxid_abc' },
+    {},
+    existsSet([winMsg, winContact]),
+    (...p) => p.join('\\'),
+  )
+  assert.equal(fillWin.dbPath, winRoot)
+  assert.equal(fillWin.ntDbPath, winMsg)
+  assert.equal(fillWin.contactDbPath, winContact)
+})
+
+test('dbStorage 缺失时可从 messageDb 兜底推导 dbPath，已有 dbPath 不被覆盖', () => {
+  assert.equal(
+    deriveDbRootFromStorage(undefined, 'C:\\Data\\wxid_1\\db_storage\\message\\message_0.db'),
+    'C:\\Data',
+  )
+  const fillKeep = ntPathsFromScan(
+    { dbStorage: STORAGE, messageDb: MSG, wxid: 'wxid_x' },
+    { dbPath: '/custom/root' },
+    existsSet([MSG, CONTACT]),
+    joinPosix,
+  )
+  assert.equal(fillKeep.dbPath, undefined)
 })

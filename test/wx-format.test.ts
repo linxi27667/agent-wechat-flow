@@ -1,0 +1,151 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import type { ChatSession, Message } from '../src/types.js'
+import {
+  classifyChatType,
+  formatMessages,
+  formatSearchHits,
+  formatSessions,
+  parseFormat,
+  parseSinceToTimestamp,
+  parseUntilToTimestamp,
+} from '../src/wx/format.js'
+
+test('parseFormat 校验合法与非法格式', () => {
+  assert.equal(parseFormat('text'), 'text')
+  assert.equal(parseFormat('MD'), 'md')
+  assert.equal(parseFormat('json'), 'json')
+  assert.equal(parseFormat('jsonl'), 'jsonl')
+  assert.throws(() => parseFormat('xml'), /--format/)
+})
+
+test('classifyChatType 正确区分群聊、公众号和单聊', () => {
+  assert.equal(classifyChatType('123456@chatroom'), 'group')
+  assert.equal(classifyChatType('gh_abcdef12345'), 'official')
+  assert.equal(classifyChatType('wxid_alice'), 'dm')
+})
+
+test('parseSinceToTimestamp 支持相对时间、日期、日期时间和 Unix 秒', () => {
+  const now = 1_700_000_000
+  assert.equal(parseSinceToTimestamp('30m', now), now - 1800)
+  assert.equal(parseSinceToTimestamp('24h', now), now - 86400)
+  assert.equal(parseSinceToTimestamp('7d', now), now - 7 * 86400)
+  assert.equal(parseSinceToTimestamp('2w', now), now - 14 * 86400)
+  assert.equal(parseSinceToTimestamp('1700000000', now), 1_700_000_000)
+
+  const localStart = parseSinceToTimestamp('2026-12-18', now)
+  const expectedStart = Math.floor(new Date(2026, 11, 18, 0, 0, 0, 0).getTime() / 1000)
+  assert.equal(localStart, expectedStart)
+
+  const localEnd = parseUntilToTimestamp('2026-12-18', now)
+  const expectedEnd = Math.floor(new Date(2026, 11, 18, 23, 59, 59, 0).getTime() / 1000)
+  assert.equal(localEnd, expectedEnd)
+
+  assert.throws(() => parseSinceToTimestamp('2026-02-30'), /无效日期/)
+  assert.throws(() => parseSinceToTimestamp('invalid-date'), /无法解析时间/)
+})
+
+test('formatSessions 默认隐藏 wxid，--show-id 时显示，且零 ANSI', () => {
+  const sessions: ChatSession[] = [
+    {
+      username: '111@chatroom',
+      type: 2,
+      unreadCount: 0,
+      summary: '明天开会\n别忘了带材料',
+      sortTimestamp: 1700000000,
+      lastTimestamp: 1700000000,
+      displayName: '研发群',
+    },
+    {
+      username: 'wxid_secret_123',
+      type: 1,
+      unreadCount: 1,
+      summary: '收到',
+      sortTimestamp: 1700000100,
+      lastTimestamp: 1700000100,
+      displayName: '张三',
+    },
+  ]
+
+  const text = formatSessions(sessions, 'text')
+  assert.match(text, /\[group\] 研发群/)
+  assert.match(text, /明天开会 \/ 别忘了带材料/)
+  assert.doesNotMatch(text, /wxid_secret_123/)
+  assert.doesNotMatch(text, /\x1b\[/)
+
+  const textWithId = formatSessions(sessions, 'text', { showId: true })
+  assert.match(textWithId, /wxid_secret_123/)
+
+  const parsed = JSON.parse(formatSessions(sessions, 'json'))
+  assert.equal(parsed.success, true)
+  assert.equal(parsed.count, 2)
+  assert.equal(parsed.sessions[0].id, undefined)
+})
+
+test('formatMessages 按时间正序输出完整文本并支持 maxChars 截断保护', () => {
+  const messages: Message[] = [
+    {
+      localId: 2,
+      serverId: '2',
+      localType: 1,
+      createTime: 1700000200,
+      isSend: 1,
+      senderUsername: null,
+      content: '第二条较晚的消息，内容要足够长以触发字符预算截断测试，补充更多测试文本确保单条长度超过一百二十个字符以上以便精确验证预算截断逻辑',
+      rawContent: '',
+      parsedContent: '第二条较晚的消息，内容要足够长以触发字符预算截断测试，补充更多测试文本确保单条长度超过一百二十个字符以上以便精确验证预算截断逻辑',
+    },
+    {
+      localId: 1,
+      serverId: '1',
+      localType: 1,
+      createTime: 1700000100,
+      isSend: 0,
+      senderUsername: 'wxid_a',
+      content: '第一条较早的消息，内容同样很长很长很长很长很长很长很长很长很长很长很长很长并且补充足够长度以确保两条合并后必然触发截断',
+      rawContent: '',
+      parsedContent: '第一条较早的消息，内容同样很长很长很长很长很长很长很长很长很长很长很长很长并且补充足够长度以确保两条合并后必然触发截断',
+    },
+  ]
+
+  const text = formatMessages('研发群', messages, 'text')
+  const firstIdx = text.indexOf('第一条较早的消息')
+  const secondIdx = text.indexOf('第二条较晚的消息')
+  assert.ok(firstIdx >= 0 && secondIdx > firstIdx, '应按时间正序输出')
+  assert.match(text, /我: 第二条/)
+
+  const truncated = formatMessages('研发群', messages, 'text', { maxChars: 120 })
+  assert.match(truncated, /\[truncated: shown 1\/2 messages/)
+  assert.match(truncated, /第二条较晚的消息/, '预算截断时应优先保留最新消息')
+
+  const jsonTrunc = JSON.parse(formatMessages('研发群', messages, 'json', { maxChars: 240 }))
+  assert.equal(jsonTrunc.success, true)
+  assert.equal(jsonTrunc.truncated, true)
+  assert.equal(jsonTrunc.shown, 1)
+})
+
+test('formatSearchHits 正确渲染搜索命中与 JSON 输出', () => {
+  const out = formatSearchHits(
+    {
+      success: true,
+      query: ['部署'],
+      elapsedMs: 120,
+      coverage: { percent: 100 },
+      hits: [
+        {
+          talker: '111@chatroom',
+          displayName: '运维群',
+          kind: '群聊',
+          time: 1700000300,
+          localId: 10,
+          snippet: '今晚准备部署新版本',
+          media: { kind: '文本' },
+        },
+      ],
+    },
+    'text',
+  )
+  assert.match(out, /命中 1 条/)
+  assert.match(out, /\[运维群\]/)
+  assert.doesNotMatch(out, /111@chatroom/)
+})

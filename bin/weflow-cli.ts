@@ -1870,11 +1870,12 @@ function applyScannedKeys(r: any): number {
     configService.set('ntSalt', String(r.primary.salt))
     configService.set('ntKey', String(r.primary.key))
   }
-  // 优先用扫描解析出的真实路径补 ntDbPath/wxid/contactDbPath（issue #24，见 ntPathsFromScan）。
+  // 优先用扫描解析出的真实路径补 dbPath/ntDbPath/wxid/contactDbPath（issue #24，见 ntPathsFromScan）。
   const fill = ntPathsFromScan(r, {
     wxid: configService.get('wxid'), ntDbPath: configService.get('ntDbPath'),
     contactDbPath: configService.get('contactDbPath'), dbPath: configService.get('dbPath'),
   }, existsSync, join)
+  if (fill.dbPath) configService.set('dbPath', fill.dbPath)
   if (fill.wxid) configService.set('wxid', fill.wxid)
   if (fill.ntDbPath) configService.set('ntDbPath', fill.ntDbPath)
   if (fill.contactDbPath) configService.set('contactDbPath', fill.contactDbPath)
