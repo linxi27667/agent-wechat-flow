@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { Command } from 'commander'
@@ -38,6 +38,16 @@ import { runDoctor, runReady, type DoctorReport, type ReadyReport } from '../src
 import type { ChatDataProvider } from '../src/wx/provider.js'
 import { resolveWxTalker, type ResolvedTalker } from '../src/wx/resolver.js'
 import { assertSafeOutputPath, defaultExternalMediaDir, writeSafeOutputFile } from '../src/wx/safety.js'
+import {
+  addWebhookAlias,
+  executeSend,
+  formatSendReport,
+  loadWebhookAliases,
+  maskWebhookUrl,
+  removeWebhookAlias,
+  resolveWebhookTarget,
+  type SendItem,
+} from '../src/wx/send.js'
 import { computeGlobalStats, computeTalkerStats, formatGlobalStats, formatTalkerStats } from '../src/wx/stats.js'
 import { collectVoices, formatVoiceReport } from '../src/wx/voice.js'
 import { runWatch, type WatchSourceEntry } from '../src/wx/watch.js'
@@ -302,7 +312,7 @@ program
   .name(defaultSrc === 'wecom' ? 'wecom' : (defaultSrc === 'all' ? 'im' : 'wx'))
   .description('AI-Native CLI-First 微信与企业微信本地只读数据引擎')
   .option('--source <src>', '数据源: wechat | wecom | all', defaultSrc)
-  .version('3.1.0-im')
+  .version('3.2.0-im')
 
 program
   .command('doctor')
@@ -1489,6 +1499,177 @@ program
       model: opts.model ? String(opts.model) : undefined,
     })
     emitOutput(formatVoiceReport(report, fmt, maxChars), fmt, opts)
+  })
+
+function collectArg(val: string, prev: string[]): string[] {
+  prev.push(val)
+  return prev
+}
+
+program
+  .command('send <target>')
+  .description('安全发送消息（默认 --dry-run 仅预检草稿，显式加 --execute 才通过企微 Webhook 或桌面桥接发送并回验落库）')
+  .option('--source <src>', '数据源: wechat | wecom | all')
+  .option('--via <channel>', '发送通道: auto | desktop | webhook', 'auto')
+  .option('-m, --text <msg>', '发送文本正文（可多次指定）', collectArg, [] as string[])
+  .option('--stdin', '从标准输入读取一条文本正文')
+  .option('--markdown', '仅 Webhook：按 Markdown 卡片格式发送')
+  .option('--image <path>', '发送图片路径（可多次指定）', collectArg, [] as string[])
+  .option('--file <path>', '发送文件路径（可多次指定，仅 desktop 通道）', collectArg, [] as string[])
+  .option('--sticker <path>', '发送表情包路径（可多次指定，仅 desktop 通道）', collectArg, [] as string[])
+  .option('--webhook <urlOrAlias>', '企微群机器人 Webhook URL 或本地别名')
+  .option('--webhook-env <envName>', '从环境变量名读取企微 Webhook URL')
+  .option('--mention-all', '仅企微 Webhook 文本：@所有人')
+  .option('--mentioned <list>', '仅企微 Webhook 文本：@指定成员 userid（逗号分隔）')
+  .option('--execute', '显式执行真实发送（省略则仅预检 --dry-run）')
+  .option('--bridge-dir <dir>', '显式指定桌面发送桥接器目录（含 cli/agent.cjs）')
+  .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
+  .option('--save-shot <png>', '桌面发送后截图保存到外部安全路径')
+  .option('--no-verify-db', '跳过发送后本地聊天数据库回读校验')
+  .option('--verify-wait-ms <ms>', '发送后等待本地落盘再回读的毫秒数', '1200')
+  .option('--idempotency-key <key>', '自定义幂等防重键（10 分钟冷却）')
+  .option('--allow-duplicate', '允许 10 分钟内重复发送相同内容')
+  .option('--allow-git-repo', '显式允许 --save-shot 写入 Git 仓库')
+  .option('--format <fmt>', '输出格式: text | json', 'text')
+  .action(async (target: string, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const src = resolveSource(opts.source, fmt)
+    const via = String(opts.via || 'auto').trim().toLowerCase()
+    if (!['auto', 'desktop', 'webhook'].includes(via)) {
+      failAndExit('INVALID_ARGUMENT', `--via 必须是 auto / desktop / webhook，收到: ${via}`, fmt)
+    }
+    const navMode = String(opts.navigation || 'auto').trim().toLowerCase()
+    if (navMode !== 'auto' && navMode !== 'keyboard_first') {
+      failAndExit('INVALID_ARGUMENT', `--navigation 必须是 auto 或 keyboard_first，收到: ${navMode}`, fmt)
+    }
+    const verifyWaitMs = parseIntArg(opts.verifyWaitMs, 'verify-wait-ms', 0, 10_000, fmt)
+
+    const items: SendItem[] = []
+    for (const t of opts.text as string[]) items.push({ type: 'text', text: String(t) })
+    if (opts.stdin) {
+      const stdinTxt = readFileSync(0, 'utf8').trim()
+      if (stdinTxt) items.push({ type: 'text', text: stdinTxt })
+    }
+    for (const p of opts.image as string[]) items.push({ type: 'image', path: String(p) })
+    for (const p of opts.file as string[]) items.push({ type: 'file', path: String(p) })
+    for (const p of opts.sticker as string[]) items.push({ type: 'sticker', path: String(p) })
+    if (items.length === 0) {
+      failAndExit('INVALID_ARGUMENT', '请至少通过 -m/--text、--stdin、--image、--file 或 --sticker 提供一条发送内容', fmt)
+    }
+
+    const useWebhook = via === 'webhook' || (via === 'auto' && Boolean(opts.webhook || opts.webhookEnv))
+    if (useWebhook) {
+      let wh
+      try {
+        wh = resolveWebhookTarget(opts.webhook || target, opts.webhookEnv)
+      } catch (e: any) {
+        failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+      }
+      if (!wh) {
+        failAndExit('INVALID_ARGUMENT', 'Webhook 通道需要提供 --webhook <urlOrAlias> 或 --webhook-env <VAR>', fmt)
+      }
+      const mentionedList: string[] = opts.mentioned
+        ? String(opts.mentioned).split(',').map((s) => s.trim()).filter(Boolean)
+        : []
+      if (opts.mentionAll && !mentionedList.includes('@all')) {
+        mentionedList.push('@all')
+      }
+      const report = await executeSend({
+        channel: 'webhook',
+        source: 'wecom',
+        target: wh.alias || target,
+        displayName: target,
+        items,
+        execute: Boolean(opts.execute),
+        webhookUrl: wh.url,
+        webhookAlias: wh.alias,
+        markdown: Boolean(opts.markdown),
+        mentionedList: mentionedList.length > 0 ? mentionedList : undefined,
+        customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
+        allowDuplicate: Boolean(opts.allowDuplicate),
+      })
+      console.log(formatSendReport(report, fmt))
+      if (!report.success) process.exit(1)
+      return
+    }
+
+    await ensureConfigured(src, fmt)
+    const { source: resolvedSrc, provider, resolved } = await resolveTalkerForSource(target, src, fmt)
+    const report = await executeSend({
+      channel: 'desktop',
+      source: resolvedSrc,
+      target: resolved.talker,
+      displayName: resolved.displayName,
+      provider,
+      items,
+      execute: Boolean(opts.execute),
+      bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
+      navigationMode: navMode as 'auto' | 'keyboard_first',
+      saveAfterShot: opts.saveShot ? String(opts.saveShot) : undefined,
+      allowGitRepo: Boolean(opts.allowGitRepo),
+      verifyDb: opts.verifyDb !== false,
+      verifyWaitMs,
+      customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
+      allowDuplicate: Boolean(opts.allowDuplicate),
+    })
+    console.log(formatSendReport(report, fmt))
+    if (!report.success) process.exit(1)
+  })
+
+program
+  .command('webhook <action> [alias] [url]')
+  .description('管理本地企微群机器人 Webhook 别名（list | add | remove，自动脱敏 key）')
+  .option('--format <fmt>', '输出格式: text | json', 'text')
+  .action((action: string, alias: string | undefined, url: string | undefined, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const act = String(action || '').trim().toLowerCase()
+    if (act === 'list') {
+      const cfg = loadWebhookAliases()
+      const entries = Object.entries(cfg.webhooks).map(([name, rec]) => ({
+        alias: name,
+        maskedUrl: maskWebhookUrl(rec.url),
+        updatedAt: rec.updatedAt,
+      }))
+      if (fmt === 'json' || fmt === 'jsonl') {
+        console.log(JSON.stringify({ success: true, count: entries.length, webhooks: entries }, null, 2))
+        return
+      }
+      if (entries.length === 0) {
+        console.log('暂无本地 Webhook 别名（可用 wecom webhook add <别名> "<企微WebhookURL>" 添加）')
+        return
+      }
+      console.log(entries.map((e, i) => `${i + 1}. ${e.alias} -> ${e.maskedUrl} (${e.updatedAt})`).join('\n'))
+      return
+    }
+    if (act === 'add') {
+      if (!alias || !url) {
+        failAndExit('INVALID_ARGUMENT', '用法: webhook add <alias> "<https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...>"', fmt)
+      }
+      try {
+        const res = addWebhookAlias(alias, url)
+        if (fmt === 'json' || fmt === 'jsonl') {
+          console.log(JSON.stringify({ success: true, ...res }, null, 2))
+        } else {
+          console.log(`已保存 Webhook 别名: ${res.alias} -> ${res.maskedUrl}`)
+        }
+      } catch (e: any) {
+        failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+      }
+      return
+    }
+    if (act === 'remove' || act === 'rm' || act === 'del') {
+      if (!alias) {
+        failAndExit('INVALID_ARGUMENT', '用法: webhook remove <alias>', fmt)
+      }
+      const removed = removeWebhookAlias(alias)
+      if (fmt === 'json' || fmt === 'jsonl') {
+        console.log(JSON.stringify({ success: true, alias, removed }, null, 2))
+      } else {
+        console.log(removed ? `已移除 Webhook 别名: ${alias}` : `未找到 Webhook 别名: ${alias}`)
+      }
+      return
+    }
+    failAndExit('INVALID_ARGUMENT', `未知 action: ${action}（支持 list | add | remove）`, fmt)
   })
 
 program
