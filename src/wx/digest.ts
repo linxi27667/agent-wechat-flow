@@ -1,0 +1,189 @@
+import { chatService } from '../services/chatService.js'
+import type { Message } from '../types.js'
+import {
+  buildTruncationHint,
+  classifyChatType,
+  compactText,
+  extractMessageContent,
+  formatTimestamp,
+  resolveSenderLabel,
+  type WxChatType,
+  type WxFormat,
+} from './format.js'
+
+export interface DigestOptions {
+  sinceSec: number
+  untilSec?: number
+  type?: WxChatType
+  chats?: string[]
+  maxSessions?: number
+  maxPerChat?: number
+}
+
+export interface DigestSection {
+  chat: string
+  type: 'group' | 'dm' | 'official'
+  id: string
+  lastTimestamp: number
+  messages: Message[]
+}
+
+export async function collectDigestSections(opts: DigestOptions): Promise<DigestSection[]> {
+  const maxSessions = opts.maxSessions && opts.maxSessions > 0 ? opts.maxSessions : 15
+  const maxPerChat = opts.maxPerChat && opts.maxPerChat > 0 ? opts.maxPerChat : 30
+  const typeFilter = opts.type || 'all'
+  const chatFilters = (opts.chats || []).map((c) => c.trim().toLowerCase()).filter(Boolean)
+
+  const detailed = await chatService.listSessionsDetailed(undefined, 1000)
+  if (detailed.failure) {
+    throw new Error(`${detailed.failure.message}${detailed.failure.detail ? ` (${detailed.failure.detail})` : ''}`)
+  }
+
+  let candidates = detailed.sessions.filter((s) => {
+    const ts = s.lastTimestamp || s.sortTimestamp || 0
+    if (ts < opts.sinceSec) return false
+    if (typeFilter !== 'all' && classifyChatType(s.username) !== typeFilter) return false
+    if (chatFilters.length > 0) {
+      const name = (s.displayName || '').toLowerCase()
+      const id = (s.username || '').toLowerCase()
+      if (!chatFilters.some((f) => name.includes(f) || id.includes(f))) return false
+    }
+    return true
+  })
+
+  candidates.sort((a, b) => (b.lastTimestamp || b.sortTimestamp || 0) - (a.lastTimestamp || a.sortTimestamp || 0))
+  candidates = candidates.slice(0, maxSessions)
+
+  const sections: DigestSection[] = []
+  for (const s of candidates) {
+    const res = await chatService.getMessagesWithShards(s.username, maxPerChat, 0, opts.sinceSec)
+    let msgs = res.messages.filter((m) => m.createTime >= opts.sinceSec)
+    if (opts.untilSec !== undefined) {
+      msgs = msgs.filter((m) => m.createTime <= opts.untilSec!)
+    }
+    if (msgs.length === 0) continue
+    msgs.sort((a, b) => (a.createTime - b.createTime) || (a.localId - b.localId))
+    sections.push({
+      chat: compactText(s.displayName || '') || s.username,
+      type: classifyChatType(s.username),
+      id: s.username,
+      lastTimestamp: s.lastTimestamp || s.sortTimestamp || 0,
+      messages: msgs,
+    })
+  }
+
+  return sections
+}
+
+export function formatDigest(
+  sections: DigestSection[],
+  format: WxFormat,
+  opts: { maxChars?: number; showId?: boolean; sinceSec?: number; untilSec?: number } = {},
+): string {
+  const maxChars = opts.maxChars && opts.maxChars > 0 ? opts.maxChars : 0
+  const showId = Boolean(opts.showId)
+  const totalMessages = sections.reduce((acc, s) => acc + s.messages.length, 0)
+
+  const normalized = sections.map((sec) => ({
+    chat: sec.chat,
+    type: sec.type,
+    ...(showId ? { id: sec.id } : {}),
+    messageCount: sec.messages.length,
+    messages: sec.messages.map((m) => ({
+      time: formatTimestamp(m.createTime),
+      timestamp: m.createTime,
+      sender: resolveSenderLabel(m, sec.chat),
+      isSend: Boolean(m.isSend),
+      content: extractMessageContent(m),
+    })),
+  }))
+
+  if (format === 'json') {
+    const base = {
+      success: true,
+      since: opts.sinceSec ? formatTimestamp(opts.sinceSec) : undefined,
+      until: opts.untilSec ? formatTimestamp(opts.untilSec) : undefined,
+      sessionCount: normalized.length,
+      totalMessages,
+      truncated: false,
+      sections: normalized,
+    }
+    let json = JSON.stringify(base, null, 2)
+    if (maxChars > 0 && json.length > maxChars && normalized.length > 0) {
+      const kept: typeof normalized = []
+      for (const sec of normalized) {
+        const cand = JSON.stringify({ ...base, sessionCount: kept.length + 1, truncated: true, sections: [...kept, sec] }, null, 2)
+        if (cand.length > maxChars && kept.length > 0) break
+        kept.push(sec)
+      }
+      json = JSON.stringify({
+        ...base,
+        sessionCount: kept.length,
+        totalMessages: kept.reduce((acc, s) => acc + s.messages.length, 0),
+        truncated: true,
+        hint: buildTruncationHint(kept.length, normalized.length, maxChars),
+        sections: kept,
+      }, null, 2)
+    }
+    return json
+  }
+
+  if (format === 'jsonl') {
+    const lines = normalized.map((s) => JSON.stringify(s))
+    if (maxChars > 0) {
+      const kept: string[] = []
+      let used = 0
+      for (const line of lines) {
+        const nextLen = used + line.length + (kept.length > 0 ? 1 : 0)
+        if (nextLen > maxChars - 120 && kept.length > 0) {
+          kept.push(JSON.stringify({ truncated: true, shownSessions: kept.length, totalSessions: normalized.length }))
+          return kept.join('\n')
+        }
+        kept.push(line)
+        used = nextLen
+      }
+    }
+    return lines.join('\n')
+  }
+
+  if (normalized.length === 0) {
+    return format === 'md' ? '## 近期会话聚合\n\n_该时间范围内无活跃消息_' : '该时间范围内无活跃消息'
+  }
+
+  const header = format === 'md'
+    ? `# 近期会话聚合 (${normalized.length} 个会话 / ${totalMessages} 条消息)\n\n`
+    : `=== 近期会话聚合 (${normalized.length} 个会话 / ${totalMessages} 条消息) ===\n`
+
+  const blockTexts = normalized.map((sec) => {
+    const idTag = showId && sec.id ? ` [${sec.id}]` : ''
+    const title = format === 'md'
+      ? `## [${sec.type}] ${sec.chat}${idTag} (${sec.messageCount} 条)`
+      : `--- [${sec.type}] ${sec.chat}${idTag} (${sec.messageCount} 条) ---`
+    const rows = sec.messages.map((m) =>
+      format === 'md'
+        ? `- **${m.time}** · **${m.sender}**: ${m.content}`
+        : `[${m.time}] ${m.sender}: ${m.content}`,
+    )
+    return [title, ...rows].join('\n')
+  })
+
+  const sep = '\n\n'
+  if (maxChars > 0) {
+    const full = header + blockTexts.join(sep)
+    if (full.length > maxChars) {
+      const kept: string[] = []
+      const budget = Math.max(80, maxChars - header.length - 130)
+      let used = 0
+      for (const bt of blockTexts) {
+        const add = bt.length + (kept.length > 0 ? sep.length : 0)
+        if (used + add > budget && kept.length > 0) break
+        kept.push(bt)
+        used += add
+      }
+      const body = header + kept.join(sep)
+      return `${body}\n${buildTruncationHint(kept.length, normalized.length, body.length)}`
+    }
+  }
+
+  return header + blockTexts.join(sep)
+}

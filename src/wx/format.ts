@@ -1,4 +1,6 @@
-import type { ChatSession, Message } from '../types.js'
+import { join } from 'node:path'
+import type { MediaRecord } from '../services/exportService.js'
+import type { ChatSession, Contact, Message } from '../types.js'
 
 export type WxFormat = 'text' | 'md' | 'json' | 'jsonl'
 export type WxChatType = 'all' | 'group' | 'dm' | 'official'
@@ -27,6 +29,16 @@ export function classifyChatType(username: string): 'group' | 'dm' | 'official' 
   if (id.includes('@chatroom')) return 'group'
   if (id.startsWith('gh_')) return 'official'
   return 'dm'
+}
+
+export function sanitizeFileName(name: string): string {
+  const cleaned = String(name || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 64)
+  return cleaned || 'unknown'
 }
 
 export function formatTimestamp(sec: number): string {
@@ -109,7 +121,7 @@ export function parseUntilToTimestamp(input: string, nowSec = Math.floor(Date.no
   return parseSinceToTimestamp(raw, nowSec)
 }
 
-function compactText(text: string): string {
+export function compactText(text: string): string {
   return String(text || '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
@@ -119,7 +131,7 @@ function compactText(text: string): string {
     .join(' / ')
 }
 
-function extractMessageContent(m: Message): string {
+export function extractMessageContent(m: Message): string {
   const parsed = compactText(m.parsedContent || '')
   if (parsed) return parsed
   const raw = compactText(m.rawContent || m.content || '')
@@ -130,7 +142,7 @@ function extractMessageContent(m: Message): string {
   return `[消息 type=${m.localType}]`
 }
 
-function resolveSenderLabel(m: Message, talkerLabel: string): string {
+export function resolveSenderLabel(m: Message, talkerLabel: string): string {
   if (m.isSend) return '我'
   const withDisplay = m as Message & { senderDisplay?: string }
   return withDisplay.senderDisplay || m.senderUsername || talkerLabel
@@ -191,27 +203,111 @@ export function formatSessions(
     .join('\n')
 }
 
-function buildTruncationHint(shown: number, total: number, chars: number): string {
+export function formatContacts(
+  contacts: Contact[],
+  format: WxFormat,
+  opts: { showId?: boolean } = {},
+): string {
+  const showId = Boolean(opts.showId)
+  const rows = contacts.map((c, idx) => {
+    const type = classifyChatType(c.username)
+    const displayName = compactText(c.remark || c.displayName || c.nickname || c.alias || '') || c.username
+    const nickname = compactText(c.nickname || '')
+    const remark = compactText(c.remark || '')
+    return {
+      index: idx + 1,
+      type,
+      name: displayName,
+      ...(remark ? { remark } : {}),
+      ...(nickname && nickname !== displayName ? { nickname } : {}),
+      ...(showId ? { id: c.username } : {}),
+    }
+  })
+
+  if (format === 'json') {
+    return JSON.stringify({ success: true, count: rows.length, contacts: rows }, null, 2)
+  }
+  if (format === 'jsonl') {
+    return rows.map((r) => JSON.stringify(r)).join('\n')
+  }
+  if (rows.length === 0) {
+    return format === 'md' ? '## 通讯录\n\n_暂无匹配联系人_' : '暂无匹配联系人'
+  }
+  if (format === 'md') {
+    const header = showId
+      ? '| # | 类型 | 名称 | 昵称 | ID |\n| :--- | :--- | :--- | :--- | :--- |'
+      : '| # | 类型 | 名称 | 昵称 |\n| :--- | :--- | :--- | :--- |'
+    const body = rows.map((r) => {
+      const n = r.name.replace(/\|/g, '\\|')
+      const nick = (r.nickname || '').replace(/\|/g, '\\|')
+      return showId
+        ? `| ${r.index} | ${r.type} | ${n} | ${nick} | \`${r.id}\` |`
+        : `| ${r.index} | ${r.type} | ${n} | ${nick} |`
+    })
+    return ['## 通讯录', '', header, ...body].join('\n')
+  }
+
+  return rows
+    .map((r) => {
+      const nickPart = r.nickname ? ` (昵称: ${r.nickname})` : ''
+      const idPart = showId && r.id ? ` [${r.id}]` : ''
+      return `${String(r.index).padStart(2)}. [${r.type}] ${r.name}${nickPart}${idPart}`
+    })
+    .join('\n')
+}
+
+export function buildTruncationHint(shown: number, total: number, chars: number): string {
   return `[truncated: shown ${shown}/${total} messages (${chars} chars); refine with --since / --limit / --max-chars]`
+}
+
+function lookupMediaRecord(
+  mediaMap: Record<string, MediaRecord> | undefined,
+  m: Message,
+): MediaRecord | undefined {
+  if (!mediaMap) return undefined
+  const key = `${m.localId}:${m.createTime}`
+  return mediaMap[key] ?? mediaMap[String(m.localId)]
+}
+
+export interface FormatMessagesOptions {
+  maxChars?: number
+  order?: 'asc' | 'desc'
+  mediaMap?: Record<string, MediaRecord>
+  mediaBaseDir?: string
+  showIds?: boolean
 }
 
 export function formatMessages(
   talkerLabel: string,
   messages: Message[],
   format: WxFormat,
-  opts: { maxChars?: number } = {},
+  opts: FormatMessagesOptions = {},
 ): string {
   const maxChars = opts.maxChars && opts.maxChars > 0 ? opts.maxChars : 0
-  // 按时间正序输出，便于 AI 从上到下阅读完整上下文
-  const ordered = [...messages].sort((a, b) => (a.createTime - b.createTime) || (a.localId - b.localId))
-  const normalized = ordered.map((m) => ({
-    time: formatTimestamp(m.createTime),
-    timestamp: m.createTime,
-    sender: resolveSenderLabel(m, talkerLabel),
-    isSend: Boolean(m.isSend),
-    type: m.mediaType || `type:${m.localType}`,
-    content: extractMessageContent(m),
-  }))
+  const order = opts.order === 'desc' ? 'desc' : 'asc'
+  const ordered = [...messages].sort((a, b) => {
+    const diff = (a.createTime - b.createTime) || (a.localId - b.localId)
+    return order === 'desc' ? -diff : diff
+  })
+
+  const normalized = ordered.map((m) => {
+    const rec = lookupMediaRecord(opts.mediaMap, m)
+    const mediaPath = rec
+      ? (opts.mediaBaseDir ? join(opts.mediaBaseDir, rec.path) : rec.path)
+      : undefined
+    const baseContent = extractMessageContent(m)
+    const content = mediaPath ? `${baseContent} → ${mediaPath}` : baseContent
+    return {
+      ...(opts.showIds ? { localId: m.localId, serverId: m.serverId } : {}),
+      time: formatTimestamp(m.createTime),
+      timestamp: m.createTime,
+      sender: resolveSenderLabel(m, talkerLabel),
+      isSend: Boolean(m.isSend),
+      type: m.mediaType || `type:${m.localType}`,
+      content,
+      ...(mediaPath ? { mediaPath } : {}),
+    }
+  })
 
   const total = normalized.length
 
@@ -219,24 +315,44 @@ export function formatMessages(
     let selected = normalized
     let truncated = false
     if (maxChars > 0) {
-      let json = JSON.stringify({ success: true, talker: talkerLabel, total, shown: selected.length, truncated, messages: selected }, null, 2)
+      let json = JSON.stringify(
+        { success: true, talker: talkerLabel, total, shown: selected.length, truncated, messages: selected },
+        null,
+        2,
+      )
       if (json.length > maxChars && selected.length > 0) {
         truncated = true
-        // 保留最新的消息以贴合当前上下文
         const kept: typeof normalized = []
-        for (let i = normalized.length - 1; i >= 0; i--) {
-          const candidate = [normalized[i], ...kept]
-          const candidateJson = JSON.stringify({
-            success: true,
-            talker: talkerLabel,
-            total,
-            shown: candidate.length,
-            truncated: true,
-            hint: buildTruncationHint(candidate.length, total, maxChars),
-            messages: candidate,
-          }, null, 2)
-          if (candidateJson.length > maxChars && kept.length > 0) break
-          kept.unshift(normalized[i])
+        if (order === 'asc') {
+          for (let i = normalized.length - 1; i >= 0; i--) {
+            const candidate = [normalized[i], ...kept]
+            const candidateJson = JSON.stringify({
+              success: true,
+              talker: talkerLabel,
+              total,
+              shown: candidate.length,
+              truncated: true,
+              hint: buildTruncationHint(candidate.length, total, maxChars),
+              messages: candidate,
+            }, null, 2)
+            if (candidateJson.length > maxChars && kept.length > 0) break
+            kept.unshift(normalized[i])
+          }
+        } else {
+          for (const item of normalized) {
+            const candidate = [...kept, item]
+            const candidateJson = JSON.stringify({
+              success: true,
+              talker: talkerLabel,
+              total,
+              shown: candidate.length,
+              truncated: true,
+              hint: buildTruncationHint(candidate.length, total, maxChars),
+              messages: candidate,
+            }, null, 2)
+            if (candidateJson.length > maxChars && kept.length > 0) break
+            kept.push(item)
+          }
         }
         selected = kept
         json = JSON.stringify({
@@ -259,13 +375,17 @@ export function formatMessages(
     if (maxChars > 0) {
       const kept: string[] = []
       let used = 0
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const nextLen = used + lines[i].length + (kept.length > 0 ? 1 : 0)
+      const iter = order === 'asc'
+        ? [...lines.entries()].reverse()
+        : [...lines.entries()]
+      for (const [, line] of iter) {
+        const nextLen = used + line.length + (kept.length > 0 ? 1 : 0)
         if (nextLen > maxChars - 120 && kept.length > 0) {
           kept.push(JSON.stringify({ truncated: true, shown: kept.length, total, hint: buildTruncationHint(kept.length, total, used) }))
           return kept.join('\n')
         }
-        kept.unshift(lines[i])
+        if (order === 'asc') kept.unshift(line)
+        else kept.push(line)
         used = nextLen
       }
     }
@@ -276,11 +396,12 @@ export function formatMessages(
     return format === 'md' ? `## ${talkerLabel}\n\n_该条件下无消息_` : `[${talkerLabel}] 该条件下无消息`
   }
 
-  const lines = normalized.map((m) =>
-    format === 'md'
-      ? `- **${m.time}** · **${m.sender}**: ${m.content}`
-      : `[${m.time}] ${m.sender}: ${m.content}`,
-  )
+  const lines = normalized.map((m) => {
+    const idPrefix = opts.showIds && 'localId' in m ? `#${m.localId} ` : ''
+    return format === 'md'
+      ? `- **${m.time}** · **${m.sender}**: ${idPrefix}${m.content}`
+      : `[${m.time}] ${m.sender}: ${idPrefix}${m.content}`
+  })
   const header = format === 'md' ? `## ${talkerLabel} (${total} 条)\n\n` : ''
 
   if (maxChars > 0) {
@@ -289,11 +410,20 @@ export function formatMessages(
       const kept: string[] = []
       const budget = Math.max(40, maxChars - header.length - 120)
       let used = 0
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const add = lines[i].length + (kept.length > 0 ? 1 : 0)
-        if (used + add > budget && kept.length > 0) break
-        kept.unshift(lines[i])
-        used += add
+      if (order === 'asc') {
+        for (let i = lines.length - 1; i >= 0; i--) {
+          const add = lines[i].length + (kept.length > 0 ? 1 : 0)
+          if (used + add > budget && kept.length > 0) break
+          kept.unshift(lines[i])
+          used += add
+        }
+      } else {
+        for (const line of lines) {
+          const add = line.length + (kept.length > 0 ? 1 : 0)
+          if (used + add > budget && kept.length > 0) break
+          kept.push(line)
+          used += add
+        }
       }
       const body = header + kept.join('\n')
       return `${body}\n${buildTruncationHint(kept.length, total, body.length)}`

@@ -4,12 +4,16 @@ import { promisify } from 'node:util'
 import { Command } from 'commander'
 import { chatService } from '../src/services/chatService.js'
 import { configService } from '../src/services/configService.js'
+import { exportService, readMediaManifest, type MediaRecord } from '../src/services/exportService.js'
+import type { Message } from '../src/types.js'
 import { resolvePackageRoot } from '../src/utils/packageRoot.js'
 import { getPythonCommand } from '../src/utils/python.js'
 import { createPythonProcessEnv } from '../src/utils/pythonProcessEnv.js'
-import type { Message } from '../src/types.js'
+import { buildContextBlocks, formatContextBlocks, type ContextBlock } from '../src/wx/context.js'
+import { collectDigestSections, formatDigest } from '../src/wx/digest.js'
 import {
   classifyChatType,
+  formatContacts,
   formatMessages,
   formatSearchHits,
   formatSessions,
@@ -17,11 +21,16 @@ import {
   parseFormat,
   parseSinceToTimestamp,
   parseUntilToTimestamp,
+  sanitizeFileName,
   type SearchPayload,
+  type WxChatType,
   type WxFormat,
 } from '../src/wx/format.js'
+import { runMirror, type MirrorFormat } from '../src/wx/mirror.js'
 import { runDoctor, runReady, type DoctorReport, type ReadyReport } from '../src/wx/ready.js'
-import { resolveTalkerQuiet } from './cliShared.js'
+import { resolveWxTalker } from '../src/wx/resolver.js'
+import { assertSafeOutputPath, defaultExternalMediaDir, writeSafeOutputFile } from '../src/wx/safety.js'
+import { computeGlobalStats, computeTalkerStats, formatGlobalStats, formatTalkerStats } from '../src/wx/stats.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -35,12 +44,6 @@ if (process.argv[2] === 'raw') {
     { stdio: 'inherit', windowsHide: true },
   )
   process.exit(res.status ?? 1)
-}
-
-function parseIntArg(raw: unknown, field: string, min: number, max: number, format: WxFormat): number {
-  const n = Number(raw)
-  if (Number.isInteger(n) && n >= min && n <= max) return n
-  failAndExit('INVALID_ARGUMENT', `${field} 必须是 ${min}-${max} 的整数`, format)
 }
 
 function failAndExit(code: string, message: string, format: WxFormat = 'text'): never {
@@ -60,15 +63,57 @@ function safeParseFormat(raw: unknown): WxFormat {
   }
 }
 
+function safeParseChatType(raw: unknown, fmt: WxFormat): WxChatType {
+  try {
+    return parseChatType(raw)
+  } catch (e: any) {
+    failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+  }
+}
+
+function parseIntArg(raw: unknown, field: string, min: number, max: number, format: WxFormat): number {
+  const n = Number(raw)
+  if (Number.isInteger(n) && n >= min && n <= max) return n
+  failAndExit('INVALID_ARGUMENT', `${field} 必须是 ${min}-${max} 的整数`, format)
+}
+
+function ensureConfigured(fmt: WxFormat): void {
+  if (!configService.isConfigured()) {
+    failAndExit('NOT_INITIALIZED', '尚未完成初始化，请先运行: wx ready', fmt)
+  }
+}
+
+function emitOutput(
+  rendered: string,
+  fmt: WxFormat,
+  opts: { out?: string; allowGitRepo?: boolean },
+): void {
+  if (!opts.out) {
+    console.log(rendered)
+    return
+  }
+  try {
+    const absPath = writeSafeOutputFile(String(opts.out), rendered + (rendered.endsWith('\n') ? '' : '\n'), {
+      allowGitRepo: Boolean(opts.allowGitRepo),
+    })
+    if (fmt === 'json' || fmt === 'jsonl') {
+      console.log(JSON.stringify({ success: true, outPath: absPath, chars: rendered.length }))
+    } else {
+      console.log(`已写入: ${absPath} (${rendered.length} chars)`)
+    }
+  } catch (e: any) {
+    failAndExit('UNSAFE_OUTPUT_PATH', String(e?.message || e), fmt)
+  }
+}
+
 function renderDoctorText(d: DoctorReport): string {
-  const lines = [
+  return [
     `status: ${d.ok ? 'OK' : 'NOT_READY'}`,
     `runtime: Node ${d.nodeVersion} (${d.platform}) | Python ${d.python.managedVenv ? 'managed-venv' : 'system'} | missing_deps=${d.python.missing.length ? d.python.missing.join(',') : 'none'}`,
     `config: configured=${d.config.configured} version=${d.config.dataVersion || '-'} dbPath=${d.config.hasDbPath} ntDb=${d.config.hasNtDbPath} contactDb=${d.config.hasContactDbPath} dbKeyMap=${d.config.hasDbKeyMap} contactKey=${d.config.hasContactKey}`,
     `database: readable=${d.database.readable}${d.database.error ? ` error="${d.database.error}"` : ''}`,
     `search_index: built=${d.searchIndex.built} rows=${d.searchIndex.rows ?? 0} stale=${Boolean(d.searchIndex.stale)}${d.searchIndex.builtAt ? ` builtAt=${d.searchIndex.builtAt}` : ''}`,
-  ]
-  return lines.join('\n')
+  ].join('\n')
 }
 
 function renderReadyText(r: ReadyReport): string {
@@ -89,7 +134,7 @@ const program = new Command()
 program
   .name('wx')
   .description('AI-Native CLI-First 微信本地只读数据引擎（agent-wechat-flow）')
-  .version('1.34.0-wx.1')
+  .version('2.0.0-wx')
 
 program
   .command('doctor')
@@ -137,54 +182,86 @@ program
   .option('-n, --limit <number>', '最大返回条数', '30')
   .option('-k, --keyword <keyword>', '按会话名/摘要过滤')
   .option('--type <kind>', '会话类型: all | group | dm | official', 'all')
+  .option('--since <expr>', '仅看该时间后活跃的会话，如 24h / 7d / YYYY-MM-DD')
   .option('--show-id', '显示原始 wxid / 群聊 ID')
   .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const limit = parseIntArg(opts.limit, 'limit', 1, 1000, fmt)
-    let chatType: ReturnType<typeof parseChatType>
-    try {
-      chatType = parseChatType(opts.type)
-    } catch (e: any) {
-      failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+    const chatType = safeParseChatType(opts.type, fmt)
+    let sinceSec: number | undefined
+    if (opts.since) {
+      try {
+        sinceSec = parseSinceToTimestamp(String(opts.since))
+      } catch (e: any) {
+        failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+      }
     }
-
-    if (!configService.isConfigured()) {
-      failAndExit('NOT_INITIALIZED', '尚未完成初始化，请先运行: wx ready', fmt)
-    }
+    ensureConfigured(fmt)
 
     const detailed = await chatService.listSessionsDetailed(opts.keyword, limit)
     if (detailed.failure) {
       failAndExit('READ_FAILED', `${detailed.failure.message}（建议运行 wx ready）`, fmt)
     }
     let sessions = detailed.sessions
-    if (opts.keyword) {
-      const kw = String(opts.keyword).toLowerCase()
-      sessions = sessions.filter((s) =>
-        (s.username || '').toLowerCase().includes(kw) ||
-        (s.displayName || '').toLowerCase().includes(kw) ||
-        (s.summary || '').toLowerCase().includes(kw),
-      )
+    if (sinceSec !== undefined) {
+      sessions = sessions.filter((s) => (s.lastTimestamp || s.sortTimestamp || 0) >= sinceSec!)
     }
     if (chatType !== 'all') {
       sessions = sessions.filter((s) => classifyChatType(s.username) === chatType)
     }
     sessions = sessions.slice(0, limit)
-    console.log(formatSessions(sessions, fmt, { showId: Boolean(opts.showId) }))
+    emitOutput(formatSessions(sessions, fmt, { showId: Boolean(opts.showId) }), fmt, opts)
+  })
+
+program
+  .command('contacts')
+  .description('查询本地通讯录联系人（支持关键词、类型过滤与外部落盘）')
+  .option('-n, --limit <number>', '最大返回条数', '50')
+  .option('-k, --keyword <keyword>', '按备注/昵称/ID 过滤')
+  .option('--type <kind>', '联系人类型: all | group | dm | official', 'all')
+  .option('--show-id', '显示原始 wxid / 群聊 ID')
+  .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action(async (opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const limit = parseIntArg(opts.limit, 'limit', 1, 2000, fmt)
+    const chatType = safeParseChatType(opts.type, fmt)
+    ensureConfigured(fmt)
+
+    let contacts = await chatService.listContacts(opts.keyword, limit * 2)
+    if (chatType !== 'all') {
+      contacts = contacts.filter((c) => classifyChatType(c.username) === chatType)
+    }
+    contacts = contacts.slice(0, limit)
+    emitOutput(formatContacts(contacts, fmt, { showId: Boolean(opts.showId) }), fmt, opts)
   })
 
 program
   .command('read <talker>')
-  .description('读取指定会话消息（按时间正序输出，支持相对时间与字数预算）')
+  .description('读取指定会话消息（支持时间范围、正/倒序、提取媒体路径与字数预算）')
   .option('-n, --limit <number>', '最多读取条数', '50')
   .option('--since <expr>', '起始时间，如 30m / 24h / 7d / 2w / YYYY-MM-DD')
   .option('--until <expr>', '结束时间，如 YYYY-MM-DD / YYYY-MM-DD HH:MM')
+  .option('--order <dir>', '排序方向: asc（时间正序）| desc（最新在前）', 'asc')
+  .option('--with-media', '同时提取该会话缓存图片/文档到本地并返回可读绝对路径')
+  .option('--full-images', '配合 --with-media：尝试解密高清原图')
+  .option('--show-ids', '输出每条消息的 localId/serverId')
   .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '12000')
   .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
   .action(async (talkerInput: string, opts) => {
     const fmt = safeParseFormat(opts.format)
     const limit = parseIntArg(opts.limit, 'limit', 1, 5000, fmt)
     const maxChars = parseIntArg(opts.maxChars, 'max-chars', 0, 500_000, fmt)
+    const order = String(opts.order || 'asc').toLowerCase()
+    if (order !== 'asc' && order !== 'desc') {
+      failAndExit('INVALID_ARGUMENT', '--order 必须是 asc 或 desc', fmt)
+    }
 
     let sinceSec: number | undefined
     let untilSec: number | undefined
@@ -197,18 +274,25 @@ program
     if (sinceSec !== undefined && untilSec !== undefined && sinceSec > untilSec) {
       failAndExit('INVALID_ARGUMENT', '--since 不能晚于 --until', fmt)
     }
-    if (!configService.isConfigured()) {
-      failAndExit('NOT_INITIALIZED', '尚未完成初始化，请先运行: wx ready', fmt)
-    }
+    ensureConfigured(fmt)
 
-    const resolved = await resolveTalkerQuiet(talkerInput)
-    if (!resolved.ok || !resolved.talker) {
-      failAndExit('TALKER_RESOLUTION_FAILED', resolved.error || `未能匹配到会话: ${talkerInput}`, fmt)
+    let resolved
+    try {
+      resolved = await resolveWxTalker(talkerInput)
+    } catch (e: any) {
+      failAndExit('TALKER_RESOLUTION_FAILED', String(e?.message || e), fmt)
     }
     const talker = resolved.talker
 
     let messages: Message[] = []
-    if (sinceSec !== undefined || untilSec !== undefined) {
+    if (sinceSec !== undefined && untilSec === undefined) {
+      const sharded = await chatService.getMessagesWithShards(talker, limit, 0, sinceSec)
+      const needsFallback = sharded.messages.length === 0 &&
+        Boolean(sharded.shards?.items?.some((s) => s.reason === 'WINDOW_UNAVAILABLE'))
+      messages = needsFallback
+        ? await chatService.getMessagesInRange(talker, limit, sinceSec, undefined)
+        : sharded.messages.filter((m) => m.createTime >= sinceSec!)
+    } else if (untilSec !== undefined) {
       messages = await chatService.getMessagesInRange(talker, limit, sinceSec, untilSec)
     } else {
       const detailed = await chatService.getMessagesDetailed(talker, limit, 0)
@@ -218,15 +302,35 @@ program
       messages = detailed.messages
     }
 
-    const sessions = await chatService.listSessions(undefined, 200)
-    const match = sessions.find((s) => s.username === talker)
-    const label = match?.displayName || talkerInput || talker
-    console.log(formatMessages(label, messages, fmt, { maxChars }))
+    let mediaMap: Record<string, MediaRecord> | undefined
+    let mediaBaseDir: string | undefined
+    if (opts.withMedia && messages.length > 0) {
+      try {
+        mediaBaseDir = assertSafeOutputPath(
+          defaultExternalMediaDir(sanitizeFileName(resolved.displayName)),
+          { allowGitRepo: Boolean(opts.allowGitRepo) },
+        )
+        await exportService.extractMedia(talker, mediaBaseDir, true, { fullImages: Boolean(opts.fullImages) }, limit)
+        mediaMap = readMediaManifest(mediaBaseDir, talker)
+      } catch (e: any) {
+        failAndExit('MEDIA_EXTRACT_FAILED', String(e?.message || e), fmt)
+      }
+    }
+
+    const out = formatMessages(resolved.displayName, messages, fmt, {
+      maxChars,
+      order: order as 'asc' | 'desc',
+      mediaMap,
+      mediaBaseDir,
+      showIds: Boolean(opts.showIds),
+    })
+    emitOutput(out, fmt, opts)
   })
 
 program
   .command('grep <query>')
-  .description('跨全部本地聊天记录毫秒检索关键词（支持范围过滤与字数预算）')
+  .description('跨全部本地聊天记录毫秒检索关键词（支持 -C 上下文窗口与字数预算）')
+  .option('-C, --context <N>', '同时输出每条命中前后 N 条上下文消息（并自动合并重叠窗口）', '0')
   .option('--since <expr>', '起始时间，如 2026-01-01 或 30d / 12h / 2w')
   .option('--until <expr>', '结束时间，如 2026-12-18')
   .option('--chat <talker>', '仅限指定会话（显示名或 ID 子串，逗号分隔）')
@@ -239,23 +343,19 @@ program
   .option('--show-id', '显示会话原始 ID')
   .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '12000')
   .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
   .action(async (query: string, opts) => {
     const fmt = safeParseFormat(opts.format)
     const limit = parseIntArg(opts.limit, 'limit', 1, 100, fmt)
     const maxChars = parseIntArg(opts.maxChars, 'max-chars', 0, 500_000, fmt)
-    let chatType: ReturnType<typeof parseChatType>
-    try {
-      chatType = parseChatType(opts.type)
-    } catch (e: any) {
-      failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
-    }
+    const contextRadius = parseIntArg(opts.context, 'context', 0, 20, fmt)
+    const chatType = safeParseChatType(opts.type, fmt)
 
     if (!String(query || '').trim()) {
       failAndExit('MISSING_QUERY', '检索关键词不能为空', fmt)
     }
-    if (!configService.isConfigured()) {
-      failAndExit('NOT_INITIALIZED', '尚未完成初始化，请先运行: wx ready', fmt)
-    }
+    ensureConfigured(fmt)
 
     const scopeMap: Record<typeof chatType, string> = {
       all: 'all',
@@ -275,6 +375,7 @@ program
     if (opts.withMedia) args.push('--with-media')
     if (opts.expandForward) args.push('--expand-forward')
 
+    let parsed: SearchPayload & { error?: string; code?: string }
     try {
       const { stdout } = await execFileAsync(getPythonCommand(), [script, ...args], {
         timeout: 120_000,
@@ -284,19 +385,268 @@ program
       })
       const lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
       const jsonLine = [...lines].reverse().find((l) => l.startsWith('{')) || '{}'
-      const parsed = JSON.parse(jsonLine) as SearchPayload & { error?: string; code?: string }
+      parsed = JSON.parse(jsonLine) as SearchPayload & { error?: string; code?: string }
       if (!parsed.success) {
         failAndExit(parsed.code || 'SEARCH_FAILED', parsed.error || '检索失败', fmt)
       }
-      console.log(formatSearchHits(parsed, fmt, { maxChars, showId: Boolean(opts.showId) }))
     } catch (e: any) {
       failAndExit('SEARCH_FAILED', String(e?.message || e).slice(0, 240), fmt)
+    }
+
+    if (contextRadius > 0 && parsed.hits.length > 0) {
+      const byTalker = new Map<string, { label: string; hits: Array<{ localId: number; createTime: number }> }>()
+      for (const h of parsed.hits) {
+        const entry = byTalker.get(h.talker) || { label: h.displayName || h.talker, hits: [] }
+        entry.hits.push({ localId: h.localId, createTime: h.time })
+        byTalker.set(h.talker, entry)
+      }
+      const blocks: ContextBlock[] = []
+      for (const [talker, entry] of byTalker.entries()) {
+        const times = entry.hits.map((x) => x.createTime).filter((t) => Number.isFinite(t) && t > 0)
+        const minTs = times.length ? Math.max(0, Math.min(...times) - 7 * 86400) : undefined
+        const maxTs = times.length ? Math.max(...times) + 7 * 86400 : undefined
+        const msgs = await chatService.getMessagesInRange(talker, 500, minTs, maxTs)
+        blocks.push(...buildContextBlocks(entry.label, msgs, entry.hits, contextRadius))
+      }
+      emitOutput(formatContextBlocks(blocks, fmt, { maxChars, query: parsed.query }), fmt, opts)
+      return
+    }
+
+    emitOutput(formatSearchHits(parsed, fmt, { maxChars, showId: Boolean(opts.showId) }), fmt, opts)
+  })
+
+program
+  .command('digest')
+  .description('聚合近期多个活跃会话的新消息为单份紧凑日报文本')
+  .option('--since <expr>', '起始时间，如 24h / 7d / YYYY-MM-DD', '24h')
+  .option('--until <expr>', '结束时间')
+  .option('--type <kind>', '会话类型: all | group | dm | official', 'all')
+  .option('--chats <list>', '仅聚合指定会话（显示名或 ID 子串，逗号分隔）')
+  .option('--max-sessions <number>', '最多聚合会话数', '15')
+  .option('--max-per-chat <number>', '每个会话最多提取条数', '30')
+  .option('--show-id', '显示会话原始 ID')
+  .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '20000')
+  .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action(async (opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const chatType = safeParseChatType(opts.type, fmt)
+    const maxSessions = parseIntArg(opts.maxSessions, 'max-sessions', 1, 200, fmt)
+    const maxPerChat = parseIntArg(opts.maxPerChat, 'max-per-chat', 1, 500, fmt)
+    const maxChars = parseIntArg(opts.maxChars, 'max-chars', 0, 500_000, fmt)
+
+    let sinceSec: number
+    let untilSec: number | undefined
+    try {
+      sinceSec = parseSinceToTimestamp(String(opts.since || '24h'))
+      if (opts.until) untilSec = parseUntilToTimestamp(String(opts.until))
+    } catch (e: any) {
+      failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+    }
+    if (untilSec !== undefined && sinceSec > untilSec) {
+      failAndExit('INVALID_ARGUMENT', '--since 不能晚于 --until', fmt)
+    }
+    ensureConfigured(fmt)
+
+    const chats = opts.chats ? String(opts.chats).split(',').map((s) => s.trim()).filter(Boolean) : undefined
+    try {
+      const sections = await collectDigestSections({
+        sinceSec,
+        untilSec,
+        type: chatType,
+        chats,
+        maxSessions,
+        maxPerChat,
+      })
+      const rendered = formatDigest(sections, fmt, {
+        maxChars,
+        showId: Boolean(opts.showId),
+        sinceSec,
+        untilSec,
+      })
+      emitOutput(rendered, fmt, opts)
+    } catch (e: any) {
+      failAndExit('DIGEST_FAILED', String(e?.message || e), fmt)
     }
   })
 
 program
+  .command('mirror')
+  .description('增量同步聊天记录为按会话/月份组织的本地纯文本镜像目录（自动防写入 Git 仓库）')
+  .requiredOption('--out <dir>', '外部镜像根目录（如 %LOCALAPPDATA%\\wechat-mirror）')
+  .option('--since <expr>', '首次或全量拉取起点，如 30d / YYYY-MM-DD', '30d')
+  .option('--until <expr>', '截止时间')
+  .option('--type <kind>', '会话类型: all | group | dm | official', 'all')
+  .option('--chats <list>', '仅同步指定会话（显示名或 ID 子串，逗号分隔）')
+  .option('--max-sessions <number>', '最多同步会话数', '30')
+  .option('--max-per-chat <number>', '每个会话每次最多拉取条数', '2000')
+  .option('--format <fmt>', '镜像文件格式: md | text | jsonl', 'md')
+  .option('--full', '忽略增量状态，按 --since 重新拉取合并')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .option('--json', '以 JSON 打印执行结果')
+  .action(async (opts) => {
+    const outFmt: WxFormat = opts.json ? 'json' : 'text'
+    const chatType = safeParseChatType(opts.type, outFmt)
+    const maxSessions = parseIntArg(opts.maxSessions, 'max-sessions', 1, 500, outFmt)
+    const maxPerChat = parseIntArg(opts.maxPerChat, 'max-per-chat', 1, 20000, outFmt)
+    const fileFmt = String(opts.format || 'md').toLowerCase()
+    if (fileFmt !== 'md' && fileFmt !== 'text' && fileFmt !== 'jsonl') {
+      failAndExit('INVALID_ARGUMENT', 'mirror --format 必须是 md / text / jsonl', outFmt)
+    }
+
+    let sinceSec: number | undefined
+    let untilSec: number | undefined
+    try {
+      if (opts.since) sinceSec = parseSinceToTimestamp(String(opts.since))
+      if (opts.until) untilSec = parseUntilToTimestamp(String(opts.until))
+    } catch (e: any) {
+      failAndExit('INVALID_ARGUMENT', String(e?.message || e), outFmt)
+    }
+    ensureConfigured(outFmt)
+
+    const chats = opts.chats ? String(opts.chats).split(',').map((s) => s.trim()).filter(Boolean) : undefined
+    try {
+      const report = await runMirror({
+        outDir: String(opts.out),
+        sinceSec,
+        untilSec,
+        type: chatType,
+        chats,
+        maxSessions,
+        maxPerChat,
+        format: fileFmt as MirrorFormat,
+        full: Boolean(opts.full),
+        allowGitRepo: Boolean(opts.allowGitRepo),
+      })
+      if (opts.json) {
+        console.log(JSON.stringify(report, null, 2))
+      } else {
+        console.log(
+          `mirror: OK | 会话=${report.sessionsProcessed} | 新增=${report.newMessagesWritten} | 更新文件=${report.filesWritten.length} | 索引=${report.indexPath}`,
+        )
+      }
+    } catch (e: any) {
+      failAndExit('MIRROR_FAILED', String(e?.message || e), outFmt)
+    }
+  })
+
+program
+  .command('stats [talker]')
+  .description('查看全库或指定会话的活跃度、消息类型与发言分布画像')
+  .option('--since <expr>', '统计起点（指定 talker 时生效）')
+  .option('--until <expr>', '统计终点（指定 talker 时生效）')
+  .option('-n, --limit <number>', '单会话最大采样消息数', '2000')
+  .option('--format <fmt>', '输出格式: text | md | json', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action(async (talkerInput: string | undefined, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const limit = parseIntArg(opts.limit, 'limit', 1, 20000, fmt)
+    ensureConfigured(fmt)
+
+    if (!talkerInput) {
+      const detailed = await chatService.listSessionsDetailed(undefined, 1000)
+      if (detailed.failure) {
+        failAndExit('READ_FAILED', `${detailed.failure.message}（建议运行 wx ready）`, fmt)
+      }
+      const stats = computeGlobalStats(detailed.sessions)
+      emitOutput(formatGlobalStats(stats, fmt), fmt, opts)
+      return
+    }
+
+    let sinceSec: number | undefined
+    let untilSec: number | undefined
+    try {
+      if (opts.since) sinceSec = parseSinceToTimestamp(String(opts.since))
+      if (opts.until) untilSec = parseUntilToTimestamp(String(opts.until))
+    } catch (e: any) {
+      failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+    }
+
+    let resolved
+    try {
+      resolved = await resolveWxTalker(talkerInput)
+    } catch (e: any) {
+      failAndExit('TALKER_RESOLUTION_FAILED', String(e?.message || e), fmt)
+    }
+
+    const messages = sinceSec !== undefined || untilSec !== undefined
+      ? await chatService.getMessagesInRange(resolved.talker, limit, sinceSec, untilSec)
+      : await chatService.getMessages(resolved.talker, limit, 0)
+    const stats = computeTalkerStats(resolved.displayName, messages)
+    emitOutput(formatTalkerStats(stats, fmt), fmt, opts)
+  })
+
+program
+  .command('media <talker>')
+  .description('提取指定会话的图片/文档/语音到本地安全目录并返回可读绝对路径清单')
+  .option('-n, --limit <number>', '扫描最近多少条消息的媒体', '100')
+  .option('--full-images', '尝试解密高清原图')
+  .option('--out <dir>', '外部输出目录（默认落在 %LOCALAPPDATA%\\agent-wechat-flow\\media）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .option('--format <fmt>', '输出格式: text | json', 'text')
+  .action(async (talkerInput: string, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const limit = parseIntArg(opts.limit, 'limit', 1, 5000, fmt)
+    ensureConfigured(fmt)
+
+    let resolved
+    try {
+      resolved = await resolveWxTalker(talkerInput)
+    } catch (e: any) {
+      failAndExit('TALKER_RESOLUTION_FAILED', String(e?.message || e), fmt)
+    }
+
+    let targetDir: string
+    try {
+      const rawDir = opts.out ? String(opts.out) : defaultExternalMediaDir(sanitizeFileName(resolved.displayName))
+      targetDir = assertSafeOutputPath(rawDir, { allowGitRepo: Boolean(opts.allowGitRepo) })
+    } catch (e: any) {
+      failAndExit('UNSAFE_OUTPUT_PATH', String(e?.message || e), fmt)
+    }
+
+    const res = await exportService.extractMedia(
+      resolved.talker,
+      targetDir,
+      true,
+      { fullImages: Boolean(opts.fullImages) },
+      limit,
+    )
+    if (!res.success) {
+      failAndExit('MEDIA_EXTRACT_FAILED', res.error || '媒体提取失败', fmt)
+    }
+
+    const manifest = readMediaManifest(targetDir, resolved.talker)
+    const items = Object.entries(manifest).map(([key, rec]) => ({
+      key,
+      kind: rec.kind,
+      ...(rec.name ? { name: rec.name } : {}),
+      path: join(targetDir, rec.path),
+    }))
+
+    if (fmt === 'json' || fmt === 'jsonl') {
+      console.log(JSON.stringify({
+        success: true,
+        talker: resolved.displayName,
+        outDir: targetDir,
+        count: items.length,
+        items,
+      }, null, 2))
+      return
+    }
+
+    if (items.length === 0) {
+      console.log(`[${resolved.displayName}] 最近 ${limit} 条消息中未发现可提取本地媒体（输出目录: ${targetDir}）`)
+      return
+    }
+    const lines = items.map((it, i) => `${String(i + 1).padStart(2)}. [${it.kind}] ${it.name ? `${it.name} -> ` : ''}${it.path}`)
+    console.log(`[${resolved.displayName}] 已提取 ${items.length} 项媒体 (${targetDir}):\n${lines.join('\n')}`)
+  })
+
+program
   .command('raw [args...]')
-  .description('透传调用完整底层命令行（如 export / fav / sns / media）')
+  .description('透传调用完整底层命令行（如 export / fav / sns / mcp-config）')
   .action(() => {
     // 正常执行路径已在脚本最顶部直接同步透传并退出
   })

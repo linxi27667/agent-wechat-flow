@@ -21,6 +21,8 @@ export class ChatService {
   private useRawSqlite4x = false
   /** NT 格式数据库访问 (通过 Python sqlcipher3) */
   private ntCore: NtCore | null = null
+  /** 短期会话列表缓存：避免单次 CLI 命令内 connect + listSessions 重复拉起 Python */
+  private bootSessions: { sessions: ChatSession[]; fetchedAt: number } | null = null
 
   /**
    * 检测数据版本: 3.x 或 4.x
@@ -117,9 +119,10 @@ export class ChatService {
           this.ntCore.contactSalt = allConfig.contactSalt
         }
       }
-      // 快速验证: 尝试获取会话列表
+      // 快速验证: 尝试获取会话列表（同时暖机短期缓存）
       const testResult = await this.ntCore.getSessions()
       if (testResult.success) {
+        this.bootSessions = { sessions: testResult.sessions ?? [], fetchedAt: Date.now() }
         this.connected = true
         this.activeVersion = '4.x'
         return { success: true }
@@ -203,9 +206,24 @@ export class ChatService {
     if (!conn.success) return { sessions: [], failure: connectFailure(conn.error) }
 
     if (this.ntCore) {
-      const result = await this.ntCore.getSessions(keyword)
-      if (!result.success) return { sessions: [], failure: classifyReadError(result.error) }
-      return { sessions: result.sessions ?? [] }
+      let sessions: ChatSession[]
+      if (this.bootSessions && Date.now() - this.bootSessions.fetchedAt < 3000) {
+        sessions = this.bootSessions.sessions
+      } else {
+        const result = await this.ntCore.getSessions(keyword)
+        if (!result.success) return { sessions: [], failure: classifyReadError(result.error) }
+        sessions = result.sessions ?? []
+        if (!keyword) this.bootSessions = { sessions, fetchedAt: Date.now() }
+      }
+      if (keyword) {
+        const kw = keyword.toLowerCase()
+        sessions = sessions.filter(s =>
+          (s.username || '').toLowerCase().includes(kw) ||
+          (s.displayName || '').toLowerCase().includes(kw) ||
+          (s.summary || '').toLowerCase().includes(kw),
+        )
+      }
+      return { sessions }
     }
     const core = this.activeVersion === '4.x'
       ? (this.useRawSqlite4x ? sqlcipherCore : wcdbCore)
@@ -222,9 +240,14 @@ export class ChatService {
     let sessions: ChatSession[] = []
 
     if (this.ntCore) {
-      const result = await this.ntCore.getSessions(keyword)
-      if (!result.success || !result.sessions) return []
-      sessions = result.sessions
+      if (this.bootSessions && Date.now() - this.bootSessions.fetchedAt < 3000) {
+        sessions = this.bootSessions.sessions
+      } else {
+        const result = await this.ntCore.getSessions(keyword)
+        if (!result.success || !result.sessions) return []
+        sessions = result.sessions
+        if (!keyword) this.bootSessions = { sessions, fetchedAt: Date.now() }
+      }
     } else if (this.activeVersion === '4.x') {
       if (this.useRawSqlite4x) {
         const result = await sqlcipherCore.getSessions()
@@ -406,6 +429,7 @@ export class ChatService {
     } else if (this.activeVersion === '3.x') {
       try { sqlcipherCore.close() } catch { }
     }
+    this.bootSessions = null
     this.connected = false
     this.activeVersion = null
     this.useRawSqlite4x = false

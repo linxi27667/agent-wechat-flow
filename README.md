@@ -1,14 +1,19 @@
 # agent-wechat-flow（CLI-First 微信本地只读数据引擎）
 
-> 本仓库基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli)（[MIT License](./LICENSE)）进行 AI-Native 二次开发：去除了对 MCP 常驻加载的强依赖，提供零噪声全局命令 `wx` / `agent-wechat`、一键自愈（`wx ready`）、紧凑纯文本/Markdown/JSONL 输出以及配套跨 Agent `SKILL.md`，同时保留 `wx raw` 对原版全部命令的向下兼容。
+> 本仓库基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli)（[MIT License](./LICENSE)）深度二次开发：彻底摆脱 MCP 常驻 Schema 负担，提供零噪声全局命令 `wx` / `agent-wechat`、一键自愈（`wx ready`）、上下文搜索（`wx grep -C`）、多会话日报聚合（`wx digest`）、增量 Markdown 本地镜像（`wx mirror`）、统计画像（`wx stats`）、媒体提取（`wx media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
 
 ```powershell
-wx ready                                  # 一键补齐 venv / 扫描内存取钥 / 建全文索引
-wx doctor                                 # 只读体检（输出已脱敏）
-wx ls -n 20 --type group                  # 列出最近群聊会话
-wx read "联系人或群名" --since 24h        # 按时间正序读紧凑聊天记录（自动预算截断）
-wx grep "关键词" --since 7d --with-text   # 跨全部本地分片毫秒搜索
-wx raw export "联系人" md                 # 透传调用原版完整命令
+wx ready                                              # 一键补齐 venv / 内存扫描取钥 / 建全文索引
+wx doctor                                             # 只读脱敏体检
+wx ls -n 20 --type group --since 7d                   # 列出近期活跃群聊
+wx contacts -k "关键词"                               # 查通讯录（覆盖长期未聊联系人）
+wx read "联系人或群名" --since 24h --with-media        # 按时间正序读消息（支持内联媒体路径与预算截断）
+wx grep "关键词" -C 3 --since 7d                      # 跨库毫秒搜索并自动合并上下文窗口
+wx digest --since 24h --max-sessions 15               # 聚合近期活跃会话为单份紧凑文本
+wx mirror --out "%LOCALAPPDATA%\wx-mirror" --since 30d # 增量生成按月归档的本地 Markdown 镜像
+wx stats "联系人或群名"                               # 会话活跃度、消息类型与发言排行画像
+wx media "联系人或群名" -n 100                        # 提取缓存图片/文档/语音并返回绝对路径
+wx raw export "联系人" md                             # 透传调用原版完整命令
 ```
 
 ---

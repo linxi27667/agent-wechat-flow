@@ -1,14 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { ChatSession, Message } from '../src/types.js'
+import type { ChatSession, Contact, Message } from '../src/types.js'
 import {
   classifyChatType,
+  formatContacts,
   formatMessages,
   formatSearchHits,
   formatSessions,
   parseFormat,
   parseSinceToTimestamp,
   parseUntilToTimestamp,
+  sanitizeFileName,
 } from '../src/wx/format.js'
 
 test('parseFormat 校验合法与非法格式', () => {
@@ -148,4 +150,28 @@ test('formatSearchHits 正确渲染搜索命中与 JSON 输出', () => {
   assert.match(out, /命中 1 条/)
   assert.match(out, /\[运维群\]/)
   assert.doesNotMatch(out, /111@chatroom/)
+})
+
+test('sanitizeFileName、formatContacts、倒序与媒体路径内联标注', () => {
+  assert.equal(sanitizeFileName('a/b:c*d?"<>|'), 'a_b_c_d_____')
+  assert.equal(sanitizeFileName('...'), 'unknown')
+
+  const contacts: Contact[] = [
+    { username: 'wxid_123', displayName: '张三', remark: '张总', nickname: '阿三' },
+  ]
+  const cText = formatContacts(contacts, 'text')
+  assert.match(cText, /张总/)
+  assert.doesNotMatch(cText, /wxid_123/)
+
+  const msgs: Message[] = [
+    { localId: 10, serverId: '10', localType: 3, createTime: 1700000100, isSend: 0, senderUsername: 'wxid_123', content: '', rawContent: '', parsedContent: '[图片]' },
+    { localId: 11, serverId: '11', localType: 1, createTime: 1700000200, isSend: 1, senderUsername: null, content: '收到', rawContent: '收到', parsedContent: '收到' },
+  ]
+  const desc = formatMessages('张总', msgs, 'text', {
+    order: 'desc',
+    mediaMap: { '10:1700000100': { path: 'wxid_123_assets/img_10.jpg', kind: 'image' } },
+    mediaBaseDir: 'C:\\media',
+  })
+  assert.ok(desc.indexOf('收到') < desc.indexOf('[图片]'), 'desc 应最新消息在前')
+  assert.match(desc, /→ C:\\media\\wxid_123_assets\\img_10\.jpg/)
 })
