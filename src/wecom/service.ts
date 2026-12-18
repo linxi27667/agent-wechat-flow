@@ -1,10 +1,16 @@
 import { existsSync } from 'node:fs'
+import { dirname } from 'node:path'
 import type { ChatSession, Contact, Message } from '../types.js'
 import { classifyReadError, type ReadFailure } from '../services/readFailure.js'
 import type { ChatDataProvider } from '../wx/provider.js'
 import { syncWecomSnapshot, type WecomSyncReport } from './bridge.js'
 import { searchWecomIndex, type WecomSearchOptions } from './search.js'
-import { WecomStore, type WecomDatabasePaths } from './store.js'
+import {
+  WecomStore,
+  type WecomDatabasePaths,
+  type WecomGroupMember,
+  type WecomOrgMember,
+} from './store.js'
 import type { SearchPayload } from '../wx/format.js'
 
 export class WecomService implements ChatDataProvider {
@@ -106,6 +112,21 @@ export class WecomService implements ChatDataProvider {
   async search(opts: WecomSearchOptions): Promise<SearchPayload> {
     const { sync, store } = await this.ensureReadyStore()
     return searchWecomIndex(sync.sourceId, sync.fingerprint, store, opts)
+  }
+
+  async getAccountRoot(): Promise<string> {
+    const { sync } = await this.ensureReadyStore()
+    return dirname(sync.dataDir)
+  }
+
+  async listConversationMembers(talker: string): Promise<WecomGroupMember[]> {
+    const { store } = await this.ensureReadyStore()
+    return store.listConversationMembers(talker)
+  }
+
+  async listOrganization(keyword?: string, limit = 500): Promise<WecomOrgMember[]> {
+    const { store } = await this.ensureReadyStore()
+    return store.listOrganization(keyword, limit)
   }
 }
 

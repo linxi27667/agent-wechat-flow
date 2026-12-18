@@ -9,6 +9,7 @@ import { connectFailure, classifyReadError, type ReadFailure } from './readFailu
 import type { ChatSession, Message, Contact, DataVersion } from '../types.js'
 import { collectMessagesInRange } from './messageQuery.js'
 import { resolvePackageRoot } from '../utils/packageRoot.js'
+import { loadWxSessionDiskCache, saveWxSessionDiskCache } from '../wx/sessionCache.js'
 
 // 创建单例
 const wcdbCore = new WcdbCore()
@@ -21,6 +22,7 @@ export class ChatService {
   private useRawSqlite4x = false
   /** NT 格式数据库访问 (通过 Python sqlcipher3) */
   private ntCore: NtCore | null = null
+  private ntDbPathLoaded: string | null = null
   /** 短期会话列表缓存：避免单次 CLI 命令内 connect + listSessions 重复拉起 Python */
   private bootSessions: { sessions: ChatSession[]; fetchedAt: number } | null = null
 
@@ -119,10 +121,22 @@ export class ChatService {
           this.ntCore.contactSalt = allConfig.contactSalt
         }
       }
-      // 快速验证: 尝试获取会话列表（同时暖机短期缓存）
+      // 快速验证: 先查 <1ms 磁盘会话缓存（session.db+contact.db 未变化时免拉 Python）
+      const diskCached = loadWxSessionDiskCache(ntDbPath, this.ntCore.contactDbPath)
+      if (diskCached) {
+        this.ntDbPathLoaded = ntDbPath
+        this.bootSessions = { sessions: diskCached, fetchedAt: Date.now() }
+        this.connected = true
+        this.activeVersion = '4.x'
+        return { success: true }
+      }
+      // 缓存未命中：尝试获取会话列表（同时暖机内存与磁盘缓存）
       const testResult = await this.ntCore.getSessions()
       if (testResult.success) {
-        this.bootSessions = { sessions: testResult.sessions ?? [], fetchedAt: Date.now() }
+        const list = testResult.sessions ?? []
+        this.ntDbPathLoaded = ntDbPath
+        this.bootSessions = { sessions: list, fetchedAt: Date.now() }
+        saveWxSessionDiskCache(ntDbPath, this.ntCore.contactDbPath, list)
         this.connected = true
         this.activeVersion = '4.x'
         return { success: true }
@@ -213,7 +227,10 @@ export class ChatService {
         const result = await this.ntCore.getSessions(keyword)
         if (!result.success) return { sessions: [], failure: classifyReadError(result.error) }
         sessions = result.sessions ?? []
-        if (!keyword) this.bootSessions = { sessions, fetchedAt: Date.now() }
+        if (!keyword) {
+          this.bootSessions = { sessions, fetchedAt: Date.now() }
+          if (this.ntDbPathLoaded) saveWxSessionDiskCache(this.ntDbPathLoaded, this.ntCore.contactDbPath, sessions)
+        }
       }
       if (keyword) {
         const kw = keyword.toLowerCase()
@@ -246,7 +263,10 @@ export class ChatService {
         const result = await this.ntCore.getSessions(keyword)
         if (!result.success || !result.sessions) return []
         sessions = result.sessions
-        if (!keyword) this.bootSessions = { sessions, fetchedAt: Date.now() }
+        if (!keyword) {
+          this.bootSessions = { sessions, fetchedAt: Date.now() }
+          if (this.ntDbPathLoaded) saveWxSessionDiskCache(this.ntDbPathLoaded, this.ntCore.contactDbPath, sessions)
+        }
       }
     } else if (this.activeVersion === '4.x') {
       if (this.useRawSqlite4x) {

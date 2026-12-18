@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join, relative } from 'node:path'
 import { chatService } from '../services/chatService.js'
 import type { ChatSession, Message } from '../types.js'
+import { mapWithConcurrency } from './concurrency.js'
 import {
   classifyChatType,
   compactText,
@@ -316,8 +317,7 @@ export async function runMirror(
   candidates.sort((a, b) => (b.lastTimestamp || b.sortTimestamp || 0) - (a.lastTimestamp || a.sortTimestamp || 0))
   candidates = candidates.slice(0, maxSessions)
 
-  const inputs: MirrorSessionInput[] = []
-  for (const s of candidates) {
+  const rawInputs = await mapWithConcurrency(candidates, 4, async (s): Promise<MirrorSessionInput | null> => {
     const prev = prevState.sessions[s.username]
     // 增量同步时保留 60 秒重叠窗口防止同秒漏消息，下游合并器按 createTime:localId 去重
     const incrementalSince = !opts.full && prev?.lastTimestamp ? Math.max(0, prev.lastTimestamp - 60) : undefined
@@ -326,14 +326,15 @@ export async function runMirror(
       : (incrementalSince ?? opts.sinceSec)
 
     const messages = await provider.getMessagesInRange(s.username, maxPerChat, effectiveSince, opts.untilSec)
-    if (messages.length === 0) continue
-    inputs.push({
+    if (messages.length === 0) return null
+    return {
       username: s.username,
       displayName: compactText(s.displayName || '') || s.username,
       type: classifyChatType(s.username),
       messages,
-    })
-  }
+    }
+  })
+  const inputs = rawInputs.filter((x): x is MirrorSessionInput => x !== null)
 
   return writeMirrorSnapshot(absOut, inputs, { format: opts.format || 'md', allowGitRepo: opts.allowGitRepo })
 }

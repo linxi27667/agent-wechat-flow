@@ -138,13 +138,16 @@ if (-not (Test-Path $localBin)) {
 $nodePosix = ConvertTo-PosixPath $nodeExe
 $wxEntryWin = Join-Path $repoRoot 'wx.cjs'
 $wecomEntryWin = Join-Path $repoRoot 'wecom.cjs'
+$imEntryWin = Join-Path $repoRoot 'im.cjs'
 $wxEntryPosix = ConvertTo-PosixPath $wxEntryWin
 $wecomEntryPosix = ConvertTo-PosixPath $wecomEntryWin
+$imEntryPosix = ConvertTo-PosixPath $imEntryWin
 
 $wrappers = @(
     @{ Name = 'wx'; EntryWin = $wxEntryWin; EntryPosix = $wxEntryPosix },
     @{ Name = 'agent-wechat'; EntryWin = $wxEntryWin; EntryPosix = $wxEntryPosix },
-    @{ Name = 'wecom'; EntryWin = $wecomEntryWin; EntryPosix = $wecomEntryPosix }
+    @{ Name = 'wecom'; EntryWin = $wecomEntryWin; EntryPosix = $wecomEntryPosix },
+    @{ Name = 'im'; EntryWin = $imEntryWin; EntryPosix = $imEntryPosix }
 )
 
 foreach ($w in $wrappers) {
@@ -157,7 +160,7 @@ foreach ($w in $wrappers) {
     Write-Utf8NoBom -Path $cmdPath -Content $cmdBody
     Write-Utf8NoBom -Path $shPath -Content $shBody
 }
-Write-Step "Generated CLI wrappers in $localBin (wx, wecom, agent-wechat)"
+Write-Step "Generated CLI wrappers in $localBin (wx, wecom, im, agent-wechat)"
 
 # 6. Check and update User PATH
 $normalizedTarget = $localBin.TrimEnd('\').ToLowerInvariant()

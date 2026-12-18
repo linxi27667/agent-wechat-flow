@@ -6,6 +6,7 @@
   "bin": {
     "wx": "wx.cjs",
     "wecom": "wecom.cjs",
+    "im": "im.cjs",
     "agent-wechat": "wx.cjs",
     "weflow-cli": "cli.cjs",
     "weflow-mcp": "mcp-entry.mjs"
@@ -13,6 +14,7 @@
   "files": [
     "wx.cjs",
     "wecom.cjs",
+    "im.cjs",
     "cli.cjs",
     "mcp-entry.mjs",
     "native/wecom-bridge/Cargo.toml",

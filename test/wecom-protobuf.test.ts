@@ -1,10 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  decodeDocumentConversationMeta,
   decodeWecomMessagePayload,
   decodeWecomMetadataBody,
   decodeWecomUserProfile,
+  isOpaqueIdentifier,
   normalizeWecomTimestampSec,
+  summarizeEmbeddedCardJson,
 } from '../src/wecom/protobuf.js'
 
 function encodeVarint(n: bigint | number): Uint8Array {
@@ -145,4 +148,54 @@ test('decodeWecomMetadataBody 过滤手机缓存路径、wework.qpic.cn CDN 链�
   // Only CDN URL without readable text -> preserved as fallback
   const onlyCdn = fieldBytes(2, Buffer.from('https://wework.qpic.cn/wwpic3az/12345/0', 'utf8'))
   assert.equal(decodeWecomMetadataBody(onlyCdn), 'https://wework.qpic.cn/wwpic3az/12345/0')
+})
+
+test('summarizeEmbeddedCardJson、isOpaqueIdentifier、视频与系统事件及 M: 文档元信息解码', () => {
+  // JSON card envelope (ct=561 / 573)
+  const cardJson = JSON.stringify({
+    header: { title: '考勤异常提醒', subtitle: '昨日漏打卡1次' },
+    horizontal_content_list: [
+      { keyname: '日期', value: '2026-12-17' },
+      { keyname: '状态', value: '待补卡' },
+    ],
+  })
+  assert.equal(
+    summarizeEmbeddedCardJson(cardJson),
+    '考勤异常提醒 · 昨日漏打卡1次 · 日期:2026-12-17',
+  )
+  const cardPayload = decodeWecomMessagePayload(561, fieldBytes(1, Buffer.from(cardJson, 'utf8')))
+  assert.equal(cardPayload.text, '[卡片] 考勤异常提醒 · 昨日漏打卡1次 · 日期:2026-12-17')
+
+  // Opaque tokens & jump URIs filtered
+  assert.equal(isOpaqueIdentifier('CAEQ1234567890abcdef'), true)
+  assert.equal(isOpaqueIdentifier('CAMQabcdef1234567890'), true)
+  assert.equal(isOpaqueIdentifier('*1*abcdef0123456789abcdef'), true)
+  assert.equal(isOpaqueIdentifier('wxwork://jump?page=mail'), true)
+  assert.equal(isOpaqueIdentifier('正常业务标题'), false)
+
+  // Video (ct=23) prefers readable filename over hashes
+  const videoRaw = concatBytes(
+    fieldBytes(2, Buffer.from('0123456789abcdef0123456789abcdef', 'utf8')),
+    fieldBytes(3, Buffer.from('C:\\temp\\设备测试实拍.mp4', 'utf8')),
+  )
+  const video = decodeWecomMessagePayload(23, videoRaw)
+  assert.equal(video.mediaType, '视频')
+  assert.equal(video.mediaFileName, '设备测试实拍.mp4')
+  assert.equal(video.text, '[视频: 设备测试实拍.mp4]')
+
+  // Short binary interaction event (ct=1011)
+  const sysEvt = decodeWecomMessagePayload(1011, Buffer.from([0x08, 0x01, 0x10, 0x02]))
+  assert.equal(sysEvt.text, '[系统/交互事件]')
+
+  // M: doc & journal metadata
+  const docMetaRaw = concatBytes(
+    fieldInt(1, 9001002),
+    fieldBytes(4, Buffer.from('https://doc.weixin.qq.com/journal/e3_abc123', 'utf8')),
+    fieldBytes(5, Buffer.from('研发日报-12月第3周', 'utf8')),
+  )
+  assert.deepEqual(decodeDocumentConversationMeta('M:9001002', docMetaRaw), {
+    title: '研发日报-12月第3周',
+    isReport: true,
+  })
+  assert.equal(decodeDocumentConversationMeta('R:9001002', docMetaRaw), null)
 })

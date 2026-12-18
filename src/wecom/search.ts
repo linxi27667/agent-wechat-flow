@@ -57,23 +57,127 @@ export function getWecomIndexStatus(sourceId: string, currentFingerprint?: strin
   }
 }
 
+function tryIncrementalUpdateIndex(
+  idxPath: string,
+  fingerprint: string,
+  store: WecomStore,
+): WecomIndexStatus | null {
+  if (!existsSync(idxPath)) return null
+  let prevMaxId = 0
+  let prevTotalRows = 0
+  let idxDb: ReturnType<typeof openSqliteDb> | null = null
+  try {
+    idxDb = openSqliteDb(idxPath, false)
+    const metaRows = idxDb.prepare('SELECT k, v FROM wecom_meta').all()
+    const meta = new Map<string, string>()
+    for (const r of metaRows) meta.set(String(r.k), String(r.v))
+    prevMaxId = Number(meta.get('maxMessageId') || 0)
+    prevTotalRows = Number(meta.get('totalMessageRows') || 0)
+    if (prevMaxId <= 0 || prevTotalRows <= 0) {
+      idxDb.close()
+      return null
+    }
+    if (meta.get('fingerprint') === fingerprint) {
+      const cnt = idxDb.prepare('SELECT COUNT(*) AS c FROM wecom_msgs').get()
+      idxDb.close()
+      return {
+        built: true,
+        rows: Number(cnt?.c ?? 0),
+        builtAt: meta.get('builtAt'),
+        stale: false,
+        indexPath: idxPath,
+      }
+    }
+
+    const stats = store.getMessageTableStats()
+    if (stats.count < prevTotalRows || stats.maxMessageId < prevMaxId) {
+      idxDb.close()
+      return null
+    }
+    if (stats.maxMessageId === prevMaxId && stats.count === prevTotalRows) {
+      const builtAt = new Date().toISOString()
+      idxDb.prepare("INSERT OR REPLACE INTO wecom_meta (k, v) VALUES ('fingerprint', ?)").run(fingerprint)
+      idxDb.prepare("INSERT OR REPLACE INTO wecom_meta (k, v) VALUES ('builtAt', ?)").run(builtAt)
+      const cnt = idxDb.prepare('SELECT COUNT(*) AS c FROM wecom_msgs').get()
+      idxDb.close()
+      return {
+        built: true,
+        rows: Number(cnt?.c ?? 0),
+        builtAt,
+        stale: false,
+        indexPath: idxPath,
+      }
+    }
+
+    const deltaRows = store.extractIndexableRowsSince(prevMaxId)
+    execSqliteBatch(idxDb, 'BEGIN')
+    const insMsg = idxDb.prepare(
+      `INSERT INTO wecom_msgs (local_id, talker, display_name, kind, sender, create_time, content_type, media_kind, body, body_lower)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    const insFts = idxDb.prepare('INSERT INTO wecom_fts (rowid, body, display_name) VALUES (?, ?, ?)')
+    for (const r of deltaRows) {
+      const res = insMsg.run(
+        r.localId,
+        r.talker,
+        r.displayName,
+        r.kind,
+        r.sender,
+        r.createTime,
+        r.contentType,
+        r.mediaKind,
+        r.body,
+        r.body.toLowerCase(),
+      )
+      insFts.run(Number(res.lastInsertRowid), r.body, r.displayName)
+    }
+    const builtAt = new Date().toISOString()
+    const upsertMeta = idxDb.prepare('INSERT OR REPLACE INTO wecom_meta (k, v) VALUES (?, ?)')
+    upsertMeta.run('fingerprint', fingerprint)
+    upsertMeta.run('builtAt', builtAt)
+    upsertMeta.run('maxMessageId', String(stats.maxMessageId))
+    upsertMeta.run('totalMessageRows', String(stats.count))
+    const cnt = idxDb.prepare('SELECT COUNT(*) AS c FROM wecom_msgs').get()
+    upsertMeta.run('rowCount', String(Number(cnt?.c ?? 0)))
+    execSqliteBatch(idxDb, 'COMMIT')
+    idxDb.close()
+    return {
+      built: true,
+      rows: Number(cnt?.c ?? 0),
+      builtAt,
+      stale: false,
+      indexPath: idxPath,
+    }
+  } catch {
+    try {
+      idxDb?.close()
+    } catch {
+      // ignore close errors
+    }
+    return null
+  }
+}
+
 export function buildWecomSearchIndex(
   sourceId: string,
   fingerprint: string,
   store: WecomStore,
   force = false,
 ): WecomIndexStatus {
+  const idxPath = indexPathForSource(sourceId)
   if (!force) {
     const status = getWecomIndexStatus(sourceId, fingerprint)
     if (status.built && !status.stale) return status
+    const inc = tryIncrementalUpdateIndex(idxPath, fingerprint, store)
+    if (inc) return inc
   }
 
   const root = defaultWecomIndexRoot()
   mkdirSync(root, { recursive: true })
-  const idxPath = indexPathForSource(sourceId)
   const tmpPath = `${idxPath}.tmp`
   removeFileQuietly(tmpPath)
 
+  const stats = store.getMessageTableStats()
   const rows = store.extractAllIndexableRows()
   const db = openSqliteDb(tmpPath, false)
   try {
@@ -124,6 +228,8 @@ export function buildWecomSearchIndex(
     insMeta.run('fingerprint', fingerprint)
     insMeta.run('builtAt', builtAt)
     insMeta.run('rowCount', String(rows.length))
+    insMeta.run('maxMessageId', String(stats.maxMessageId))
+    insMeta.run('totalMessageRows', String(stats.count))
     execSqliteBatch(db, 'COMMIT')
     execSqliteBatch(db, 'CREATE INDEX idx_wecom_msgs_time ON wecom_msgs(create_time DESC, talker)')
   } finally {

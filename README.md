@@ -1,6 +1,6 @@
-# agent-wechat-flow（CLI-First 微信 & 企业微信本地只读数据引擎）
+# agent-wechat-flow（CLI-First 微信 & 企业微信本地只读数据引擎 v3.0）
 
-> 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**与**企业微信（`wecom` / `wx --source wecom`）**本地只读查询——无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、上下文检索（`grep -C`）、多会话日报聚合（`digest`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
+> 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**、**企业微信（`wecom` / `wx --source wecom`）**与**跨平台双源聚合（`im` / `--source all`）**本地只读查询——无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、上下文检索（`grep -C`）、多会话日报聚合（`digest`）、高密决策简报（`briefing`）、实时只读流监听（`watch`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取/定位（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
 
 ## Windows 3 步快速上手
 
@@ -11,7 +11,7 @@ git clone https://github.com/linxi27667/agent-wechat-flow.git
 cd agent-wechat-flow
 ```
 
-2. **一键初始化环境**（安装依赖、编译 TypeScript 与 `wecom-bridge.exe`、生成 `wx` / `wecom` / `agent-wechat` 全局命令并安装 Skill）：
+2. **一键初始化环境**（安装依赖、编译 TypeScript 与 `wecom-bridge.exe`、生成 `wx` / `wecom` / `im` / `agent-wechat` 全局命令并安装 Skill）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/setup-wecom.ps1
@@ -21,7 +21,25 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-wecom.ps1
 
 ```powershell
 wx ready       # 个人微信环境自愈 + 取钥 + 建全文索引
-wecom ready    # 企业微信 DPAPI 取钥 + 快照解密 + 建全文索引
+wecom ready    # 企业微信 DPAPI 取钥 + 4-DB WAL 增量同步 + 真增量 FTS 索引
+im doctor      # 一次检查双源健康状态（脱敏）
+```
+
+### v3.0 极速引擎架构（4 项核心提速）
+
+- **企业微信 4-DB 精简 + `message.base.db` WAL 增量回放**：Rust 原生桥接器仅同步 `message / session / user / company` 4 个核心库；当仅 WAL 变化时直接拷贝基础快照并追加 WAL 回放，免去重解整份大库。
+- **Node 零子进程秒级快照复用**：`active-source.json` + `.snapshot-meta.json` v2 直接对比源库及 WAL 字节级时间戳，未变动时 `<1 ms` 跳过派生进程；目录映射写入 `.dir-cache.json`，常见查询在 `110–170 ms` 完成。
+- **真增量 FTS5 索引**：`wecom_meta` 跟踪 `maxMessageId` 与 `totalMessageRows`，仅 `WHERE message_id > prevMaxId` 追加新消息行与分词索引。
+- **个人微信会话磁盘缓存 + 受控并发**：`session.db` / `contact.db` 签名未变时 `wx ls` 热启动毫秒级命中；`digest / mirror / grep -C` 采用 `concurrency=4` 并发拉取。
+
+### 跨平台聚合入口（`im` / `--source all`）
+
+```powershell
+im ls --since 24h -n 20                         # 同时拉取个人微信 + 企微最近活跃会话（带 [微信]/[企微] 标签）
+im grep "关键词" -C 2 -n 15                     # 并行双库搜索并按时间合并命中与上下文窗口
+im briefing --since 24h --max-sessions 12       # 自动提取 @提及、拍板决策、阻塞异常与近期流转文件/卡片
+im watch --since 10m --interval 3               # 实时只读流式监听新消息（支持 --keyword / --chats / --format jsonl）
+im read "会话或联系人名" --since 24h --with-media
 ```
 
 ### 个人微信（`wx` / `--source wechat`）
@@ -29,11 +47,12 @@ wecom ready    # 企业微信 DPAPI 取钥 + 快照解密 + 建全文索引
 ```powershell
 wx ready                                              # 一键补齐 venv / 内存扫描取钥 / 建全文索引
 wx doctor                                             # 只读脱敏体检
-wx ls -n 20 --type group --since 7d                   # 列出近期活跃群聊
+wx ls -n 20 --type group --since 7d                   # 列出近期活跃群聊（自动脱敏 wxid_ 发言前缀）
 wx contacts -k "关键词"                               # 查通讯录（覆盖长期未聊联系人）
 wx read "联系人或群名" --since 24h --with-media        # 按时间正序读消息（支持内联媒体路径与预算截断）
 wx grep "关键词" -C 3 --since 7d                      # 跨库毫秒搜索并自动合并上下文窗口
 wx digest --since 24h --max-sessions 15               # 聚合近期活跃会话为单份紧凑文本
+wx briefing --since 24h                               # 提炼近期重点决策、待办与流转文件简报
 wx mirror --out "%LOCALAPPDATA%\wx-mirror" --since 30d # 增量生成按月归档的本地 Markdown 镜像
 wx stats "联系人或群名"                               # 会话活跃度、消息类型与发言排行画像
 wx media "联系人或群名" -n 100                        # 提取缓存图片/文档/语音并返回绝对路径
@@ -42,31 +61,25 @@ wx raw export "联系人" md                             # 透传调用原版完
 
 ### 企业微信 WXWork 5.x（`wecom` / `wx --source wecom`）
 
-若未运行 `scripts/setup-wecom.ps1`，也可手动构建纯 Rust 原生只读桥接器（生成约 530 KB 的 `native/bin/wecom-bridge.exe`）：
-
 ```powershell
-cd native\wecom-bridge
-cargo test
-cargo build --release
-copy target\release\wecom-bridge.exe ..\bin\wecom-bridge.exe
-```
-
-保持企业微信 PC 客户端登录状态，零重启一键取钥（DPAPI 加密缓存至 `%USERPROFILE%\.weflow-cli\wecom-keys.json`）、同步 wxSQLite3 + WAL 快照并建立本地 FTS 索引：
-
-```powershell
-wecom ready                                              # 自动取钥 + DPAPI缓存 + 解密同步 + 建全文索引
+wecom ready                                              # 自动取钥 + DPAPI 缓存 + 增量同步 + FTS 索引
 wecom doctor                                             # 脱敏自检（零密钥/聊天正文输出）
-wecom ls -n 20 --since 7d                                # 列出最近活跃单聊/群聊/应用通知
+wecom ls -n 20 --since 7d                                # 列出最近活跃单聊/群聊/应用通知（含 M: 文档真实标题与 JSON 卡片摘要）
 wecom contacts -k "姓名或部门"                           # 查企业微信通讯录（自动解析部门与职位）
-wecom read "联系人或群名" -n 50                          # 读会话（含语音转文字、文件与富文本）
+wecom read "联系人或群名" -n 50 --with-media             # 读会话并关联 WXWork/Cache 明文媒体绝对路径
+wecom media "联系人或群名" -n 100                        # 定位群/单聊缓存图片、文件与视频本地真实路径（可加 --out 安全拷贝）
+wecom members "群聊名" -n 100                            # 查询群聊活跃成员名单、群昵称、部门职务与发言次数
+wecom org "关键词" -n 50                                 # 查询企业本地通讯录组织架构（部门与同事清单）
 wecom grep "关键词" -C 2 --since 30d                     # 跨全部历史消息毫秒搜索（支持中文任意子串）
 wecom digest --since 24h                                 # 聚合企微近期活跃会话
+wecom briefing --since 24h                               # 提取企微 @提及、决策拍板、阻塞异常与文件流转简报
+wecom watch --once                                       # 单轮或持续轮询实时新消息
 wecom mirror --out "%LOCALAPPDATA%\wecom-mirror" --since 30d --format md
 wecom stats                                              # 企微全库会话/消息统计画像
 wecom clean                                              # 清理临时解密快照与索引缓存（保留 DPAPI 密钥）
 ```
 
-> 也可统一通过 `wx --source wecom <cmd>` 调用；`wecom` 仅等价于预置 `WX_SOURCE=wecom` 的快捷入口，完全共用格式器、字数预算与 `.git` 防泄露门禁。
+> 也可统一通过 `wx --source wecom|all <cmd>` 调用；`wecom` 等价于预置 `WX_SOURCE=wecom`，`im` 等价于预置 `WX_SOURCE=all`，完全共用格式器、字数预算与 `.git` 防泄露门禁。
 
 ---
 

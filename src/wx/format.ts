@@ -168,7 +168,10 @@ export function formatSessions(
     const type = classifyChatType(s.username)
     const name = compactText(s.displayName || '') || s.username
     const time = formatTimestamp(s.lastTimestamp || s.sortTimestamp)
-    const summary = compactText(s.summary || '')
+    let summary = compactText(s.summary || '')
+    if (!showId && summary) {
+      summary = summary.replace(/^wxid_[A-Za-z0-9_-]{8,}\s*:\s*/i, '[成员]: ')
+    }
     return {
       index: idx + 1,
       type,

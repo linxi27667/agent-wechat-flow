@@ -1,5 +1,6 @@
 import { chatService } from '../services/chatService.js'
 import type { Message } from '../types.js'
+import { mapWithConcurrency } from './concurrency.js'
 import {
   buildTruncationHint,
   classifyChatType,
@@ -58,8 +59,7 @@ export async function collectDigestSections(
   candidates.sort((a, b) => (b.lastTimestamp || b.sortTimestamp || 0) - (a.lastTimestamp || a.sortTimestamp || 0))
   candidates = candidates.slice(0, maxSessions)
 
-  const sections: DigestSection[] = []
-  for (const s of candidates) {
+  const rawSections = await mapWithConcurrency(candidates, 4, async (s): Promise<DigestSection | null> => {
     let msgs: Message[]
     if (provider.getMessagesWithShards && opts.untilSec === undefined) {
       const res = await provider.getMessagesWithShards(s.username, maxPerChat, 0, opts.sinceSec)
@@ -71,18 +71,18 @@ export async function collectDigestSections(
     if (opts.untilSec !== undefined) {
       msgs = msgs.filter((m) => m.createTime <= opts.untilSec!)
     }
-    if (msgs.length === 0) continue
+    if (msgs.length === 0) return null
     msgs.sort((a, b) => (a.createTime - b.createTime) || (a.localId - b.localId))
-    sections.push({
+    return {
       chat: compactText(s.displayName || '') || s.username,
       type: classifyChatType(s.username),
       id: s.username,
       lastTimestamp: s.lastTimestamp || s.sortTimestamp || 0,
       messages: msgs,
-    })
-  }
+    }
+  })
 
-  return sections
+  return rawSections.filter((x): x is DigestSection => x !== null)
 }
 
 export function formatDigest(

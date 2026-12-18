@@ -160,11 +160,11 @@ pub fn read_page32(path: &Path) -> std::io::Result<[u8; 32]> {
     Ok(buf)
 }
 
-pub fn decrypt_database_with_wal(
+pub fn decrypt_main_database_only(
     src_db: &Path,
     dst_plain_db: &Path,
     raw_key: &[u8; 16],
-) -> Result<DecryptSummary, String> {
+) -> Result<(bool, usize, usize), String> {
     let mut input = Vec::new();
     File::open(src_db)
         .and_then(|mut f| f.read_to_end(&mut input))
@@ -179,7 +179,6 @@ pub fn decrypt_database_with_wal(
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
 
-    // If the source DB is already plaintext SQLite, copy it and any sibling WAL/SHM cleanly.
     if &input[..16] == SQLITE_HEADER {
         fs::write(dst_plain_db, &input)
             .map_err(|e| format!("failed to write {}: {e}", dst_plain_db.display()))?;
@@ -189,17 +188,7 @@ pub fn decrypt_database_with_wal(
         } else {
             usize::from(encoded)
         };
-        let wal_src = Path::new(&format!("{}-wal", src_db.display())).to_path_buf();
-        if wal_src.is_file() {
-            let wal_dst = Path::new(&format!("{}-wal", dst_plain_db.display())).to_path_buf();
-            let _ = fs::copy(&wal_src, &wal_dst);
-        }
-        return Ok(DecryptSummary {
-            plain_input: true,
-            page_size,
-            pages_decrypted: 0,
-            wal_frames_applied: 0,
-        });
+        return Ok((true, page_size, 0));
     }
 
     let target = RawKeyTarget::from_page32(&input[..32])
@@ -224,11 +213,36 @@ pub fn decrypt_database_with_wal(
     fs::write(dst_plain_db, &output)
         .map_err(|e| format!("failed to write {}: {e}", dst_plain_db.display()))?;
 
-    let wal_frames_applied = apply_encrypted_wal(src_db, dst_plain_db, raw_key, page_size)?;
+    Ok((false, page_size, page_count))
+}
+
+pub fn decrypt_database_with_wal(
+    src_db: &Path,
+    dst_plain_db: &Path,
+    raw_key: &[u8; 16],
+) -> Result<DecryptSummary, String> {
+    let (plain_input, page_size, pages_decrypted) =
+        decrypt_main_database_only(src_db, dst_plain_db, raw_key)?;
+
+    let wal_src = Path::new(&format!("{}-wal", src_db.display())).to_path_buf();
+    if plain_input {
+        if wal_src.is_file() {
+            let wal_dst = Path::new(&format!("{}-wal", dst_plain_db.display())).to_path_buf();
+            let _ = fs::copy(&wal_src, &wal_dst);
+        }
+        return Ok(DecryptSummary {
+            plain_input: true,
+            page_size,
+            pages_decrypted: 0,
+            wal_frames_applied: 0,
+        });
+    }
+
+    let wal_frames_applied = apply_encrypted_wal_path(&wal_src, dst_plain_db, raw_key, page_size)?;
     Ok(DecryptSummary {
         plain_input: false,
         page_size,
-        pages_decrypted: page_count,
+        pages_decrypted,
         wal_frames_applied,
     })
 }
@@ -263,13 +277,12 @@ fn read_be_u32(bytes: &[u8]) -> u32 {
     u32::from_be_bytes(bytes[..4].try_into().unwrap())
 }
 
-fn apply_encrypted_wal(
-    src_db: &Path,
+pub fn apply_encrypted_wal_path(
+    wal_path: &Path,
     dst_plain_db: &Path,
     raw_key: &[u8; 16],
     page_size: usize,
 ) -> Result<usize, String> {
-    let wal_path = Path::new(&format!("{}-wal", src_db.display())).to_path_buf();
     let wal = match fs::read(&wal_path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -482,6 +495,18 @@ mod tests {
         assert_eq!(out_bytes.len(), 8192);
         assert_eq!(&out_bytes[..4096], &p1[..]);
         assert_eq!(&out_bytes[4096..8192], &p2[..]);
+
+        // Also verify WAL-only fast path on top of decrypted base DB
+        let base_db = tmp.join("base.db");
+        let (plain_in, ps, pages) = decrypt_main_database_only(&src_db, &base_db, &key).unwrap();
+        assert!(!plain_in);
+        assert_eq!(ps, 4096);
+        assert_eq!(pages, 1);
+        let fast_db = tmp.join("fast.db");
+        fs::copy(&base_db, &fast_db).unwrap();
+        let applied = apply_encrypted_wal_path(&src_wal, &fast_db, &key, ps).unwrap();
+        assert_eq!(applied, 1);
+        assert_eq!(fs::read(&fast_db).unwrap(), out_bytes);
 
         let _ = fs::remove_dir_all(&tmp);
     }

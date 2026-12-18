@@ -37,7 +37,7 @@ export interface WecomReadyReport {
   steps: {
     bridge: { ok: boolean; detail: string }
     keyProbe: { ok: boolean; action: 'reused' | 'scanned' | 'plaintext' | 'failed'; detail: string }
-    snapshotSync: { ok: boolean; action: 'reused' | 'synced' | 'failed'; detail: string }
+    snapshotSync: { ok: boolean; action: 'reused' | 'fast-reused' | 'synced' | 'failed'; detail: string }
     searchIndex: { ok: boolean; action: 'ready' | 'built' | 'skipped' | 'failed'; detail: string; rows?: number }
   }
   doctor: WecomDoctorReport
@@ -205,7 +205,7 @@ export async function runWecomReady(
     syncStep = {
       ok: true,
       action: syncReport.action,
-      detail: `${syncReport.action === 'reused' ? '复用最新只读解密快照' : `已解密同步 ${Object.keys(syncReport.databases).length} 个库并回放 WAL`} (${syncReport.sourceId})`,
+      detail: `${syncReport.action === 'reused' || syncReport.action === 'fast-reused' ? '复用最新只读解密快照' : `已解密同步 ${Object.keys(syncReport.databases).length} 个库并回放 WAL`} (${syncReport.sourceId})`,
     }
   } catch (e: any) {
     syncStep = { ok: false, action: 'failed', detail: String(e?.message || e) }

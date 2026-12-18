@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execSqliteBatch, openSqliteDb, type NodeSqliteDatabase } from '../src/wecom/nodeSqlite.js'
+import { buildWecomSearchIndex, searchWecomIndex } from '../src/wecom/search.js'
 import { WecomStore } from '../src/wecom/store.js'
 import { resolveWxTalker } from '../src/wx/resolver.js'
 import type { ChatDataProvider } from '../src/wx/provider.js'
@@ -125,6 +126,139 @@ test('WecomStore 准确解析 64 位 ID、单聊/群聊命名、语音转文字�
     assert.equal(resolved.displayName, '高空')
     assert.equal(resolved.type, 'dm')
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('WecomStore v3.0 支持 M: 文档标题解析、.dir-cache.json 复用、增量行提取与群成员/组织架构查询', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wecom-store-v3-'))
+  const prevLocalAppData = process.env.LOCALAPPDATA
+  process.env.LOCALAPPDATA = dir
+  try {
+    const msgDbPath = join(dir, 'message.db')
+    const sessDbPath = join(dir, 'session.db')
+    const userDbPath = join(dir, 'user.db')
+
+    const udb = openSqliteDb(userDbPath, false)
+    execSqliteBatch(udb, `
+      CREATE TABLE user_table (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        real_name TEXT,
+        english_name TEXT,
+        external_corp_name TEXT,
+        external_job TEXT,
+        position TEXT,
+        mobile TEXT,
+        email TEXT,
+        pb_content BLOB
+      );
+      CREATE TABLE department_tableV2 (id INTEGER PRIMARY KEY, name TEXT, parent_id INTEGER);
+      CREATE TABLE user_dept_tableV2 (department_id INTEGER, user_id INTEGER, job TEXT, is_main_job INTEGER, sort INTEGER);
+    `)
+    udb.prepare("INSERT INTO user_table (id, name, real_name, position) VALUES (1001, '张工', '张工', '主管')").run()
+    udb.prepare("INSERT INTO user_table (id, name, real_name, position) VALUES (1002, '李工', '李工', '开发')").run()
+    udb.prepare("INSERT INTO user_table (id, name, real_name, position) VALUES (1003, '王工', '王工', '硬件')").run()
+    udb.prepare("INSERT INTO department_tableV2 VALUES (1, '公司总部', 0), (10, '嵌入式研发部', 1)").run()
+    udb.prepare("INSERT INTO user_dept_tableV2 VALUES (10, 1001, '固件', 1, 0), (10, 1002, '上位机', 1, 1), (10, 1003, '原理图', 1, 2)").run()
+    udb.close()
+
+    // M:900200 protobuf type_content: varint(900200) = [0xe8, 0xf8, 0x36]
+    const docUrl = Buffer.from('https://doc.weixin.qq.com/sheet/test_sheet', 'utf8')
+    const docTitle = Buffer.from('项目BOM核对表', 'utf8')
+    const typeContent = Buffer.concat([
+      Buffer.from([0x08, 0xe8, 0xf8, 0x36]),
+      Buffer.from([0x22, docUrl.length]),
+      docUrl,
+      Buffer.from([0x2a, docTitle.length]),
+      docTitle,
+    ])
+
+    const sdb = openSqliteDb(sessDbPath, false)
+    execSqliteBatch(sdb, `
+      CREATE TABLE conversation_table (id TEXT PRIMARY KEY, name TEXT, roomname_remark TEXT, type_content BLOB);
+      CREATE TABLE conversation_user_table (conversation_id TEXT, user_id INTEGER, nick_name TEXT);
+      CREATE TABLE unread_conversation_table (conversation_id TEXT PRIMARY KEY, unread_count INTEGER);
+    `)
+    sdb.prepare("INSERT INTO conversation_table (id, name, roomname_remark, type_content) VALUES ('R:888', '联调群', '', NULL)").run()
+    sdb.prepare("INSERT INTO conversation_table (id, name, roomname_remark, type_content) VALUES ('M:900200', '', '', ?)").run(typeContent)
+    sdb.prepare("INSERT INTO conversation_user_table VALUES ('R:888', 1002, '老李')").run()
+    sdb.close()
+
+    const mdb = openSqliteDb(msgDbPath, false)
+    execSqliteBatch(mdb, `
+      CREATE TABLE message_table (
+        message_id INTEGER PRIMARY KEY,
+        server_id INTEGER,
+        sender_id INTEGER,
+        conversation_id TEXT,
+        content_type INTEGER,
+        send_time INTEGER,
+        flag INTEGER,
+        content BLOB
+      );
+    `)
+    const insMsg = mdb.prepare('INSERT INTO message_table VALUES (?, ?, ?, ?, ?, ?, 0, ?)')
+    insMsg.run(10, 5010, 1001, 'R:888', 2, 1797600000, encTextField('第一批测试已完成'))
+    insMsg.run(20, 5020, 1002, 'M:900200', 2, 1797600100, encTextField('更新了表格第三行'))
+    mdb.close()
+
+    const store1 = WecomStore.open({ message: msgDbPath, session: sessDbPath, user: userDbPath }, '1001')
+    assert.equal(existsSync(join(dir, '.dir-cache.json')), true)
+    const dirJson = JSON.parse(readFileSync(join(dir, '.dir-cache.json'), 'utf8'))
+    assert.ok(dirJson.stamp)
+
+    // Reopen hits .dir-cache.json and resolves M: title
+    const store2 = WecomStore.open({ message: msgDbPath, session: sessDbPath, user: userDbPath }, '1001')
+    const sessions = store2.listSessions()
+    const docSession = sessions.find((s) => s.username === 'M:900200')
+    assert.ok(docSession)
+    assert.match(docSession.displayName, /项目BOM核对表/)
+
+    // Group members & org
+    const members = store2.listConversationMembers('R:888')
+    assert.equal(members.length, 2)
+    assert.equal(members[0].id, '1001')
+    assert.equal(members[1].groupNickname, '老李')
+
+    const orgAll = store2.listOrganization(undefined, 20)
+    assert.equal(orgAll.length, 2)
+    const orgDept = store2.listOrganization('嵌入式研发部', 20)
+    assert.equal(orgDept.length, 2)
+    const orgFiltered = store2.listOrganization('硬件', 20)
+    assert.equal(orgFiltered.length, 1)
+    assert.equal(orgFiltered[0].name, '王工')
+
+    // Full build then incremental delta append
+    const s1 = buildWecomSearchIndex('unit-v3', 'fp-1', store2, true)
+    assert.equal(s1.rows, 2)
+    assert.deepEqual(store2.getMessageTableStats(), { count: 2, maxMessageId: 20 })
+
+    const mdb2 = openSqliteDb(msgDbPath, false)
+    mdb2.prepare('INSERT INTO message_table VALUES (?, ?, ?, ?, ?, ?, 0, ?)').run(
+      25,
+      5025,
+      1002,
+      'R:888',
+      2,
+      1797600200,
+      encTextField('新增增量检索关键词DELTA99'),
+    )
+    mdb2.close()
+
+    const deltaRows = store1.extractIndexableRowsSince(20)
+    assert.equal(deltaRows.length, 1)
+    assert.equal(deltaRows[0].localId, 25)
+
+    // Fingerprint changes -> triggers tryIncrementalUpdateIndex without force rebuild
+    const s2 = buildWecomSearchIndex('unit-v3', 'fp-2', store2, false)
+    assert.equal(s2.rows, 3)
+
+    const hits = searchWecomIndex('unit-v3', 'fp-2', store2, { query: 'DELTA99', limit: 10 })
+    assert.equal(hits.hits.length, 1)
+    assert.match(hits.hits[0].snippet, /DELTA99/)
+  } finally {
+    process.env.LOCALAPPDATA = prevLocalAppData
     rmSync(dir, { recursive: true, force: true })
   }
 })

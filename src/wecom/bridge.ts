@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -57,7 +57,7 @@ export interface WecomProbeReport {
 
 export interface WecomSyncReport {
   ok: boolean
-  action: 'reused' | 'synced'
+  action: 'reused' | 'fast-reused' | 'synced'
   keyAction: 'reused' | 'scanned' | 'plaintext'
   keyFingerprint: string
   sourceId: string
@@ -69,6 +69,7 @@ export interface WecomSyncReport {
   details?: Array<{
     kind: string
     plainPath: string
+    mode?: string
     walFramesApplied: number
     pagesDecrypted: number
   }>
@@ -166,12 +167,97 @@ export async function probeWecom(opts: { force?: boolean; dataDir?: string } = {
   return runBridge<WecomProbeReport>(args, 120_000)
 }
 
+function readLenAndMtimeMs(path: string): { len: number; mtimeMs: number } | null {
+  try {
+    const st = statSync(path, { bigint: true })
+    return { len: Number(st.size), mtimeMs: Number(st.mtimeNs / 1_000_000n) }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * <1ms zero-spawn staleness check: compares the 4 target WXWork DB+WAL files
+ * against `.snapshot-meta.json` v2 written by `wecom-bridge sync`.
+ */
+export function tryFastReuseWecomSnapshot(): WecomSyncReport | null {
+  if (process.env.WECOM_NO_FAST_SYNC === '1') return null
+  try {
+    const root = defaultWecomSnapshotRoot()
+    const activePath = join(root, 'active-source.json')
+    if (!existsSync(activePath)) return null
+    const active = JSON.parse(readFileSync(activePath, 'utf8')) as {
+      version?: number
+      sourceId?: string
+      accountId?: string | null
+      dataDir?: string
+      outDir?: string
+    }
+    if (!active?.outDir || !active.dataDir) return null
+    const metaPath = join(active.outDir, '.snapshot-meta.json')
+    if (!existsSync(metaPath)) return null
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+      version?: number
+      sourceId?: string
+      accountId?: string | null
+      dataDir?: string
+      fingerprint?: string
+      dbStamps?: Record<string, { dbLen: number; dbMtimeMs: number; walLen: number; walMtimeMs: number }>
+      databases?: Record<string, string>
+    }
+    if (meta?.version !== 2 || !meta.dbStamps || !meta.databases?.message || !meta.fingerprint) return null
+
+    const dbFiles: Record<string, string> = {
+      message: 'message.db',
+      session: 'session.db',
+      user: 'user.db',
+      company: 'company.db',
+    }
+    for (const [kind, filename] of Object.entries(dbFiles)) {
+      const expected = meta.dbStamps[kind]
+      const srcPath = join(active.dataDir, filename)
+      const actualDb = readLenAndMtimeMs(srcPath)
+      if (!expected && !actualDb) continue
+      if (!expected || !actualDb) return null
+      if (actualDb.len !== expected.dbLen || actualDb.mtimeMs !== expected.dbMtimeMs) return null
+
+      const actualWal = readLenAndMtimeMs(`${srcPath}-wal`) || { len: 0, mtimeMs: 0 }
+      if (actualWal.len !== expected.walLen || actualWal.mtimeMs !== expected.walMtimeMs) return null
+
+      const plainOut = meta.databases[kind]
+      if (!plainOut || !existsSync(plainOut)) return null
+    }
+
+    return {
+      ok: true,
+      action: 'fast-reused',
+      keyAction: 'reused',
+      keyFingerprint: 'cached',
+      sourceId: meta.sourceId || active.sourceId || '',
+      accountId: meta.accountId ?? active.accountId ?? null,
+      dataDir: meta.dataDir || active.dataDir,
+      outDir: active.outDir,
+      fingerprint: meta.fingerprint,
+      databases: meta.databases,
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function syncWecomSnapshot(
   opts: { probe?: boolean; dataDir?: string; outDir?: string } = {},
 ): Promise<WecomSyncReport> {
   const cacheKey = `${opts.dataDir || ''}|${opts.outDir || ''}`
   if (!opts.probe && cachedSync && cachedSync.key === cacheKey && Date.now() - cachedSync.fetchedAt < 3000) {
     return cachedSync.report
+  }
+  if (!opts.probe && !opts.dataDir && !opts.outDir) {
+    const fast = tryFastReuseWecomSnapshot()
+    if (fast) {
+      cachedSync = { report: fast, fetchedAt: Date.now(), key: cacheKey }
+      return fast
+    }
   }
   const args = ['sync']
   if (opts.dataDir) args.push('--data-dir', opts.dataDir)

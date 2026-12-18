@@ -9,8 +9,10 @@ import type { Message } from '../src/types.js'
 import { resolvePackageRoot } from '../src/utils/packageRoot.js'
 import { getPythonCommand } from '../src/utils/python.js'
 import { createPythonProcessEnv } from '../src/utils/pythonProcessEnv.js'
+import { collectBriefing, formatBriefing, type BriefingSourceInput } from '../src/wx/briefing.js'
+import { mapWithConcurrency } from '../src/wx/concurrency.js'
 import { buildContextBlocks, formatContextBlocks, type ContextBlock } from '../src/wx/context.js'
-import { collectDigestSections, formatDigest } from '../src/wx/digest.js'
+import { collectDigestSections, formatDigest, type DigestSection } from '../src/wx/digest.js'
 import {
   classifyChatType,
   formatContacts,
@@ -22,6 +24,7 @@ import {
   parseSinceToTimestamp,
   parseUntilToTimestamp,
   sanitizeFileName,
+  type SearchHitPayload,
   type SearchPayload,
   type WxChatType,
   type WxFormat,
@@ -29,10 +32,12 @@ import {
 import { runMirror, type MirrorFormat } from '../src/wx/mirror.js'
 import { runDoctor, runReady, type DoctorReport, type ReadyReport } from '../src/wx/ready.js'
 import type { ChatDataProvider } from '../src/wx/provider.js'
-import { resolveWxTalker } from '../src/wx/resolver.js'
+import { resolveWxTalker, type ResolvedTalker } from '../src/wx/resolver.js'
 import { assertSafeOutputPath, defaultExternalMediaDir, writeSafeOutputFile } from '../src/wx/safety.js'
 import { computeGlobalStats, computeTalkerStats, formatGlobalStats, formatTalkerStats } from '../src/wx/stats.js'
+import { runWatch, type WatchSourceEntry } from '../src/wx/watch.js'
 import { cleanWecomSnapshot } from '../src/wecom/bridge.js'
+import { copyMatchedWecomMedia, locateWecomMedia } from '../src/wecom/media.js'
 import { runWecomDoctor, runWecomReady, type WecomDoctorReport, type WecomReadyReport } from '../src/wecom/ready.js'
 import { cleanWecomSearchIndex } from '../src/wecom/search.js'
 import { wecomService } from '../src/wecom/service.js'
@@ -82,23 +87,134 @@ function parseIntArg(raw: unknown, field: string, min: number, max: number, form
   failAndExit('INVALID_ARGUMENT', `${field} 必须是 ${min}-${max} 的整数`, format)
 }
 
-type WxSource = 'wechat' | 'wecom'
+type SingleSource = 'wechat' | 'wecom'
+type WxSource = SingleSource | 'all'
 
 function resolveSource(raw: unknown, fmt: WxFormat = 'text'): WxSource {
   const val = String(raw ?? program.opts().source ?? process.env.WX_SOURCE ?? 'wechat').trim().toLowerCase()
   if (val === 'wechat' || val === 'wx') return 'wechat'
   if (val === 'wecom' || val === 'wxwork' || val === 'qywx') return 'wecom'
-  failAndExit('INVALID_ARGUMENT', `--source 必须是 wechat 或 wecom，收到: ${val}`, fmt)
+  if (val === 'all' || val === 'im' || val === 'both') return 'all'
+  failAndExit('INVALID_ARGUMENT', `--source 必须是 wechat、wecom 或 all，收到: ${val}`, fmt)
 }
 
-function getProvider(source: WxSource): ChatDataProvider {
+function getProvider(source: SingleSource): ChatDataProvider {
   return source === 'wecom' ? wecomService : chatService
+}
+
+function sourcePrefix(source: SingleSource): string {
+  return source === 'wecom' ? '[企微] ' : '[微信] '
+}
+
+function getActiveSources(source: WxSource): SingleSource[] {
+  if (source === 'all') {
+    const list: SingleSource[] = ['wecom']
+    if (configService.isConfigured()) list.push('wechat')
+    return list
+  }
+  return [source]
 }
 
 async function ensureConfigured(source: WxSource, fmt: WxFormat): Promise<void> {
   if (source === 'wecom') return
-  if (!configService.isConfigured()) {
+  if (source === 'wechat' && !configService.isConfigured()) {
     failAndExit('NOT_INITIALIZED', '尚未完成初始化，请先运行: wx ready', fmt)
+  }
+}
+
+async function resolveTalkerForSource(
+  talkerInput: string,
+  src: WxSource,
+  fmt: WxFormat,
+): Promise<{ source: SingleSource; provider: ChatDataProvider; resolved: ResolvedTalker }> {
+  if (src !== 'all') {
+    const provider = getProvider(src)
+    try {
+      const resolved = await resolveWxTalker(talkerInput, provider)
+      return { source: src, provider, resolved }
+    } catch (e: any) {
+      failAndExit('TALKER_RESOLUTION_FAILED', String(e?.message || e), fmt)
+    }
+  }
+
+  const active = getActiveSources('all')
+  const attempts = await Promise.all(
+    active.map(async (s) => {
+      const provider = getProvider(s)
+      try {
+        const resolved = await resolveWxTalker(talkerInput, provider)
+        return { source: s, provider, resolved, error: undefined as string | undefined }
+      } catch (e: any) {
+        return { source: s, provider, resolved: undefined, error: String(e?.message || e) }
+      }
+    }),
+  )
+
+  const hits = attempts.filter((a): a is { source: SingleSource; provider: ChatDataProvider; resolved: ResolvedTalker; error: undefined } => Boolean(a.resolved))
+  if (hits.length === 1) return hits[0]
+  if (hits.length > 1) {
+    const exact = hits.filter((h) => h.resolved.session?.displayName === talkerInput || h.resolved.talker === talkerInput)
+    if (exact.length === 1) return exact[0]
+    const labels = hits.map((h) => `${sourcePrefix(h.source).trim()}:${h.resolved.displayName}`).join(' | ')
+    failAndExit(
+      'TALKER_RESOLUTION_FAILED',
+      `会话 "${talkerInput}" 在多个数据源中均有匹配 (${labels})，请加 --source wecom 或 --source wechat 指定目标`,
+      fmt,
+    )
+  }
+  const errors = attempts.map((a) => `${a.source}: ${a.error || '未找到'}`).join('；')
+  failAndExit('TALKER_RESOLUTION_FAILED', `未找到会话 "${talkerInput}" (${errors})`, fmt)
+}
+
+async function runWechatPythonSearch(
+  query: string,
+  chatType: WxChatType,
+  limit: number,
+  opts: {
+    since?: unknown
+    until?: unknown
+    chat?: unknown
+    all?: unknown
+    withText?: unknown
+    withMedia?: unknown
+    expandForward?: unknown
+  },
+  fmt: WxFormat,
+): Promise<SearchPayload & { error?: string; code?: string }> {
+  const scopeMap: Record<typeof chatType, string> = {
+    all: 'all',
+    group: 'chatroom',
+    dm: 'private',
+    official: 'official',
+  }
+
+  const pkgRoot = resolvePackageRoot(import.meta.url)
+  const script = join(pkgRoot, 'scripts', 'search_messages.py')
+  const args = ['--query', String(query), '--scope', scopeMap[chatType], '--limit', String(limit), '--json']
+  if (opts.since) args.push('--since', String(opts.since))
+  if (opts.until) args.push('--until', String(opts.until))
+  if (opts.chat) args.push('--talker', String(opts.chat))
+  if (opts.all) args.push('--all')
+  if (opts.withText) args.push('--with-text')
+  if (opts.withMedia) args.push('--with-media')
+  if (opts.expandForward) args.push('--expand-forward')
+
+  try {
+    const { stdout } = await execFileAsync(getPythonCommand(), [script, ...args], {
+      timeout: 120_000,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+      env: createPythonProcessEnv({}),
+    })
+    const lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    const jsonLine = [...lines].reverse().find((l) => l.startsWith('{')) || '{}'
+    const parsed = JSON.parse(jsonLine) as SearchPayload & { error?: string; code?: string }
+    if (!parsed.success) {
+      failAndExit(parsed.code || 'SEARCH_FAILED', parsed.error || '检索失败', fmt)
+    }
+    return parsed
+  } catch (e: any) {
+    failAndExit('SEARCH_FAILED', String(e?.message || e).slice(0, 240), fmt)
   }
 }
 
@@ -174,22 +290,34 @@ function renderWecomReadyText(r: WecomReadyReport): string {
 
 const program = new Command()
 
-const defaultSrc: WxSource = String(process.env.WX_SOURCE || 'wechat').toLowerCase() === 'wecom' ? 'wecom' : 'wechat'
+const rawDefaultSrc = String(process.env.WX_SOURCE || 'wechat').trim().toLowerCase()
+const defaultSrc: WxSource = rawDefaultSrc === 'wecom' ? 'wecom' : (rawDefaultSrc === 'all' || rawDefaultSrc === 'im' ? 'all' : 'wechat')
 
 program
-  .name(defaultSrc === 'wecom' ? 'wecom' : 'wx')
-  .description('AI-Native CLI-First 微信与企业微信本地只读数据引擎（agent-wechat-flow）')
-  .option('--source <src>', '数据源: wechat | wecom', defaultSrc)
-  .version('2.1.0-wx')
+  .name(defaultSrc === 'wecom' ? 'wecom' : (defaultSrc === 'all' ? 'im' : 'wx'))
+  .description('AI-Native CLI-First 微信与企业微信本地只读数据引擎')
+  .option('--source <src>', '数据源: wechat | wecom | all', defaultSrc)
+  .version('3.0.0-im')
 
 program
   .command('doctor')
   .description('只读体检：检查运行时依赖、配置/密钥状态、数据库可读性与索引状态（已脱敏）')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--format <fmt>', '输出格式: text | json', 'text')
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
+    if (src === 'all') {
+      const [wecomReport, wechatReport] = await Promise.all([runWecomDoctor(), runDoctor()])
+      const ok = wecomReport.ok || wechatReport.ok
+      if (fmt === 'json' || fmt === 'jsonl') {
+        console.log(JSON.stringify({ ok, sources: { wecom: wecomReport, wechat: wechatReport } }, null, 2))
+      } else {
+        console.log([renderWecomDoctorText(wecomReport), '---', renderDoctorText(wechatReport)].join('\n'))
+      }
+      if (!ok) process.exit(1)
+      return
+    }
     if (src === 'wecom') {
       const report = await runWecomDoctor()
       if (fmt === 'json' || fmt === 'jsonl') {
@@ -212,7 +340,7 @@ program
 program
   .command('ready')
   .description('一键自愈：自动取钥（个人微信/企业微信）、同步只读快照并构建本地全文索引')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--rescan', '即使当前库可读，也强制重新扫描内存密钥')
   .option('--skip-index', '跳过全文索引构建/检查')
   .option('--no-fix-venv', '不要自动安装缺失的 Python 依赖（仅个人微信）')
@@ -221,6 +349,26 @@ program
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
+    const timeBudget = parseIntArg(opts.timeBudget, 'time-budget', 5, 900, fmt)
+    if (src === 'all') {
+      const [wecomReport, wechatReport] = await Promise.all([
+        runWecomReady({ rescan: Boolean(opts.rescan), skipIndex: Boolean(opts.skipIndex) }),
+        runReady({
+          rescan: Boolean(opts.rescan),
+          skipIndex: Boolean(opts.skipIndex),
+          timeBudget,
+          fixVenv: opts.fixVenv !== false,
+        }),
+      ])
+      const ok = wecomReport.ok || wechatReport.ok
+      if (fmt === 'json' || fmt === 'jsonl') {
+        console.log(JSON.stringify({ ok, sources: { wecom: wecomReport, wechat: wechatReport } }, null, 2))
+      } else {
+        console.log([renderWecomReadyText(wecomReport), '---', renderReadyText(wechatReport)].join('\n'))
+      }
+      if (!ok) process.exit(1)
+      return
+    }
     if (src === 'wecom') {
       const report = await runWecomReady({
         rescan: Boolean(opts.rescan),
@@ -234,7 +382,6 @@ program
       if (!report.ok) process.exit(1)
       return
     }
-    const timeBudget = parseIntArg(opts.timeBudget, 'time-budget', 5, 900, fmt)
     const report = await runReady({
       rescan: Boolean(opts.rescan),
       skipIndex: Boolean(opts.skipIndex),
@@ -252,7 +399,7 @@ program
 program
   .command('ls')
   .description('列出本地会话（紧凑格式，默认隐藏原始 ID）')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('-n, --limit <number>', '最大返回条数', '30')
   .option('-k, --keyword <keyword>', '按会话名/摘要过滤')
   .option('--type <kind>', '会话类型: all | group | dm | official', 'all')
@@ -264,7 +411,6 @@ program
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
-    const provider = getProvider(src)
     const limit = parseIntArg(opts.limit, 'limit', 1, 1000, fmt)
     const chatType = safeParseChatType(opts.type, fmt)
     let sinceSec: number | undefined
@@ -277,12 +423,38 @@ program
     }
     await ensureConfigured(src, fmt)
 
-    const detailed = await provider.listSessionsDetailed(opts.keyword, sinceSec !== undefined || chatType !== 'all' ? Math.max(limit, 1000) : limit)
-    if (detailed.failure) {
-      const hint = src === 'wecom' ? 'wecom ready' : 'wx ready'
-      failAndExit('READ_FAILED', `${detailed.failure.message}（建议运行 ${hint}）`, fmt)
+    const fetchLimit = sinceSec !== undefined || chatType !== 'all' ? Math.max(limit, 1000) : limit
+    let sessions: Awaited<ReturnType<ChatDataProvider['listSessions']>> = []
+    if (src === 'all') {
+      const active = getActiveSources('all')
+      const results = await Promise.all(
+        active.map(async (s) => ({
+          source: s,
+          res: await getProvider(s).listSessionsDetailed(opts.keyword, fetchLimit),
+        })),
+      )
+      const okCount = results.filter((r) => !r.res.failure).length
+      if (okCount === 0) {
+        const err = results.map((r) => `${r.source}: ${r.res.failure?.message || '读取失败'}`).join('；')
+        failAndExit('READ_FAILED', err, fmt)
+      }
+      for (const r of results) {
+        if (r.res.failure) continue
+        const prefix = sourcePrefix(r.source)
+        for (const item of r.res.sessions) {
+          sessions.push({ ...item, displayName: `${prefix}${item.displayName || item.username}` })
+        }
+      }
+      sessions.sort((a, b) => (b.lastTimestamp || b.sortTimestamp || 0) - (a.lastTimestamp || a.sortTimestamp || 0))
+    } else {
+      const detailed = await getProvider(src).listSessionsDetailed(opts.keyword, fetchLimit)
+      if (detailed.failure) {
+        const hint = src === 'wecom' ? 'wecom ready' : 'wx ready'
+        failAndExit('READ_FAILED', `${detailed.failure.message}（建议运行 ${hint}）`, fmt)
+      }
+      sessions = detailed.sessions
     }
-    let sessions = detailed.sessions
+
     if (sinceSec !== undefined) {
       sessions = sessions.filter((s) => (s.lastTimestamp || s.sortTimestamp || 0) >= sinceSec!)
     }
@@ -296,7 +468,7 @@ program
 program
   .command('contacts')
   .description('查询本地通讯录联系人（支持关键词、类型过滤与外部落盘）')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('-n, --limit <number>', '最大返回条数', '50')
   .option('-k, --keyword <keyword>', '按备注/昵称/ID 过滤')
   .option('--type <kind>', '联系人类型: all | group | dm | official', 'all')
@@ -307,12 +479,33 @@ program
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
-    const provider = getProvider(src)
     const limit = parseIntArg(opts.limit, 'limit', 1, 2000, fmt)
     const chatType = safeParseChatType(opts.type, fmt)
     await ensureConfigured(src, fmt)
 
-    let contacts = await provider.listContacts(opts.keyword, limit * 2)
+    let contacts: Awaited<ReturnType<ChatDataProvider['listContacts']>> = []
+    if (src === 'all') {
+      const active = getActiveSources('all')
+      const results = await Promise.all(
+        active.map(async (s) => ({
+          source: s,
+          list: await getProvider(s).listContacts(opts.keyword, limit * 2).catch(() => []),
+        })),
+      )
+      for (const r of results) {
+        const prefix = sourcePrefix(r.source)
+        for (const c of r.list) {
+          contacts.push({
+            ...c,
+            remark: c.remark ? `${prefix}${c.remark}` : undefined,
+            nickname: c.remark ? c.nickname : `${prefix}${c.nickname || c.username}`,
+          })
+        }
+      }
+    } else {
+      contacts = await getProvider(src).listContacts(opts.keyword, limit * 2)
+    }
+
     if (chatType !== 'all') {
       contacts = contacts.filter((c) => classifyChatType(c.username) === chatType)
     }
@@ -322,14 +515,14 @@ program
 
 program
   .command('read <talker>')
-  .description('读取指定会话消息（支持时间范围、正/倒序、提取媒体路径与字数预算）')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .description('读取指定会话消息（支持时间范围、正/倒序、提取/定位媒体路径与字数预算）')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('-n, --limit <number>', '最多读取条数', '50')
   .option('--since <expr>', '起始时间，如 30m / 24h / 7d / 2w / YYYY-MM-DD')
   .option('--until <expr>', '结束时间，如 YYYY-MM-DD / YYYY-MM-DD HH:MM')
   .option('--order <dir>', '排序方向: asc（时间正序）| desc（最新在前）', 'asc')
-  .option('--with-media', '同时提取该会话缓存图片/文档到本地并返回可读绝对路径（个人微信）')
-  .option('--full-images', '配合 --with-media：尝试解密高清原图')
+  .option('--with-media', '关联本地缓存图片/文档/语音（个人微信批提取；企业微信定位 Cache 明文绝对路径）')
+  .option('--full-images', '配合 --with-media：尝试解密高清原图（仅个人微信）')
   .option('--show-ids', '输出每条消息的 localId/serverId')
   .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '12000')
   .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
@@ -338,7 +531,6 @@ program
   .action(async (talkerInput: string, opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
-    const provider = getProvider(src)
     const limit = parseIntArg(opts.limit, 'limit', 1, 5000, fmt)
     const maxChars = parseIntArg(opts.maxChars, 'max-chars', 0, 500_000, fmt)
     const order = String(opts.order || 'asc').toLowerCase()
@@ -359,12 +551,7 @@ program
     }
     await ensureConfigured(src, fmt)
 
-    let resolved
-    try {
-      resolved = await resolveWxTalker(talkerInput, provider)
-    } catch (e: any) {
-      failAndExit('TALKER_RESOLUTION_FAILED', String(e?.message || e), fmt)
-    }
+    const { source: resolvedSource, provider, resolved } = await resolveTalkerForSource(talkerInput, src, fmt)
     const talker = resolved.talker
 
     let messages: Message[] = []
@@ -387,16 +574,26 @@ program
 
     let mediaMap: Record<string, MediaRecord> | undefined
     let mediaBaseDir: string | undefined
-    if (src === 'wechat' && opts.withMedia && messages.length > 0) {
-      try {
-        mediaBaseDir = assertSafeOutputPath(
-          defaultExternalMediaDir(sanitizeFileName(resolved.displayName)),
-          { allowGitRepo: Boolean(opts.allowGitRepo) },
-        )
-        await exportService.extractMedia(talker, mediaBaseDir, true, { fullImages: Boolean(opts.fullImages) }, limit)
-        mediaMap = readMediaManifest(mediaBaseDir, talker)
-      } catch (e: any) {
-        failAndExit('MEDIA_EXTRACT_FAILED', String(e?.message || e), fmt)
+    if (opts.withMedia && messages.length > 0) {
+      if (resolvedSource === 'wechat') {
+        try {
+          mediaBaseDir = assertSafeOutputPath(
+            defaultExternalMediaDir(sanitizeFileName(resolved.displayName)),
+            { allowGitRepo: Boolean(opts.allowGitRepo) },
+          )
+          await exportService.extractMedia(talker, mediaBaseDir, true, { fullImages: Boolean(opts.fullImages) }, limit)
+          mediaMap = readMediaManifest(mediaBaseDir, talker)
+        } catch (e: any) {
+          failAndExit('MEDIA_EXTRACT_FAILED', String(e?.message || e), fmt)
+        }
+      } else {
+        try {
+          const accountRoot = await wecomService.getAccountRoot()
+          const located = locateWecomMedia(accountRoot, messages)
+          mediaMap = located.mediaMap
+        } catch {
+          mediaMap = undefined
+        }
       }
     }
 
@@ -413,7 +610,7 @@ program
 program
   .command('grep <query>')
   .description('跨全部本地聊天记录毫秒检索关键词（支持 -C 上下文窗口与字数预算）')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('-C, --context <N>', '同时输出每条命中前后 N 条上下文消息（并自动合并重叠窗口）', '0')
   .option('--since <expr>', '起始时间，如 2026-01-01 或 30d / 12h / 2w')
   .option('--until <expr>', '结束时间，如 2026-12-18')
@@ -432,7 +629,6 @@ program
   .action(async (query: string, opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
-    const provider = getProvider(src)
     const limit = parseIntArg(opts.limit, 'limit', 1, 100, fmt)
     const maxChars = parseIntArg(opts.maxChars, 'max-chars', 0, 500_000, fmt)
     const contextRadius = parseIntArg(opts.context, 'context', 0, 20, fmt)
@@ -443,16 +639,22 @@ program
     }
     await ensureConfigured(src, fmt)
 
-    let parsed: SearchPayload & { error?: string; code?: string }
-    if (src === 'wecom') {
-      let sinceSec: number | undefined
-      let untilSec: number | undefined
+    let sinceSec: number | undefined
+    let untilSec: number | undefined
+    if (src === 'wecom' || src === 'all') {
       try {
         if (opts.since) sinceSec = parseSinceToTimestamp(String(opts.since))
         if (opts.until) untilSec = parseUntilToTimestamp(String(opts.until))
       } catch (e: any) {
         failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
       }
+    }
+
+    type TaggedHit = SearchHitPayload & { _source: SingleSource }
+    let parsed: SearchPayload & { error?: string; code?: string }
+    const hitSourceByTalker = new Map<string, SingleSource>()
+
+    if (src === 'wecom') {
       try {
         parsed = await wecomService.search({
           query: String(query),
@@ -465,60 +667,72 @@ program
           withText: Boolean(opts.withText),
         })
       } catch (e: any) {
-        failAndExit('SEARCH_FAILED', String(e?.message || e), fmt)
-      }
-    } else {
-      const scopeMap: Record<typeof chatType, string> = {
-        all: 'all',
-        group: 'chatroom',
-        dm: 'private',
-        official: 'official',
-      }
-
-      const pkgRoot = resolvePackageRoot(import.meta.url)
-      const script = join(pkgRoot, 'scripts', 'search_messages.py')
-      const args = ['--query', String(query), '--scope', scopeMap[chatType], '--limit', String(limit), '--json']
-      if (opts.since) args.push('--since', String(opts.since))
-      if (opts.until) args.push('--until', String(opts.until))
-      if (opts.chat) args.push('--talker', String(opts.chat))
-      if (opts.all) args.push('--all')
-      if (opts.withText) args.push('--with-text')
-      if (opts.withMedia) args.push('--with-media')
-      if (opts.expandForward) args.push('--expand-forward')
-
-      try {
-        const { stdout } = await execFileAsync(getPythonCommand(), [script, ...args], {
-          timeout: 120_000,
-          maxBuffer: 16 * 1024 * 1024,
-          windowsHide: true,
-          env: createPythonProcessEnv({}),
-        })
-        const lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-        const jsonLine = [...lines].reverse().find((l) => l.startsWith('{')) || '{}'
-        parsed = JSON.parse(jsonLine) as SearchPayload & { error?: string; code?: string }
-        if (!parsed.success) {
-          failAndExit(parsed.code || 'SEARCH_FAILED', parsed.error || '检索失败', fmt)
-        }
-      } catch (e: any) {
         failAndExit('SEARCH_FAILED', String(e?.message || e).slice(0, 240), fmt)
+      }
+    } else if (src === 'wechat') {
+      parsed = await runWechatPythonSearch(String(query), chatType, limit, opts, fmt)
+    } else {
+      const active = getActiveSources('all')
+      const [wecomRes, wechatRes] = await Promise.all([
+        wecomService.search({
+          query: String(query),
+          scope: chatType,
+          chat: opts.chat ? String(opts.chat) : undefined,
+          sinceSec,
+          untilSec,
+          limit,
+          matchAll: Boolean(opts.all),
+          withText: Boolean(opts.withText),
+        }).catch(() => undefined),
+        active.includes('wechat')
+          ? runWechatPythonSearch(String(query), chatType, limit, opts, fmt).catch(() => undefined)
+          : Promise.resolve(undefined),
+      ])
+      if (!wecomRes && !wechatRes) {
+        failAndExit('SEARCH_FAILED', '微信与企业微信检索均失败', fmt)
+      }
+      const tagged: TaggedHit[] = []
+      if (wecomRes?.hits) {
+        for (const h of wecomRes.hits) {
+          tagged.push({ ...h, displayName: `${sourcePrefix('wecom')}${h.displayName || h.talker}`, _source: 'wecom' })
+        }
+      }
+      if (wechatRes?.hits) {
+        for (const h of wechatRes.hits) {
+          tagged.push({ ...h, displayName: `${sourcePrefix('wechat')}${h.displayName || h.talker}`, _source: 'wechat' })
+        }
+      }
+      tagged.sort((a, b) => (b.time || 0) - (a.time || 0))
+      const sliced = tagged.slice(0, limit)
+      for (const h of sliced) {
+        hitSourceByTalker.set(`${h._source}:${h.talker}`, h._source)
+      }
+      parsed = {
+        success: true,
+        query: String(query).trim().split(/\s+/).filter(Boolean),
+        hits: sliced.map(({ _source, ...rest }) => rest),
       }
     }
 
     if (contextRadius > 0 && parsed.hits.length > 0) {
-      const byTalker = new Map<string, { label: string; hits: Array<{ localId: number; createTime: number }> }>()
+      const byGroup = new Map<string, { source: SingleSource; talker: string; label: string; hits: Array<{ localId: number; createTime: number }> }>()
       for (const h of parsed.hits) {
-        const entry = byTalker.get(h.talker) || { label: h.displayName || h.talker, hits: [] }
+        const hitSrc: SingleSource = src === 'all'
+          ? (h.displayName?.startsWith('[企微] ') || hitSourceByTalker.has(`wecom:${h.talker}`) ? 'wecom' : 'wechat')
+          : src
+        const groupKey = `${hitSrc}:${h.talker}`
+        const entry = byGroup.get(groupKey) || { source: hitSrc, talker: h.talker, label: h.displayName || h.talker, hits: [] }
         entry.hits.push({ localId: h.localId, createTime: h.time })
-        byTalker.set(h.talker, entry)
+        byGroup.set(groupKey, entry)
       }
-      const blocks: ContextBlock[] = []
-      for (const [talker, entry] of byTalker.entries()) {
+      const perTalkerBlocks = await mapWithConcurrency([...byGroup.values()], 4, async (entry) => {
         const times = entry.hits.map((x) => x.createTime).filter((t) => Number.isFinite(t) && t > 0)
         const minTs = times.length ? Math.max(0, Math.min(...times) - 7 * 86400) : undefined
         const maxTs = times.length ? Math.max(...times) + 7 * 86400 : undefined
-        const msgs = await provider.getMessagesInRange(talker, 500, minTs, maxTs)
-        blocks.push(...buildContextBlocks(entry.label, msgs, entry.hits, contextRadius))
-      }
+        const msgs = await getProvider(entry.source).getMessagesInRange(entry.talker, 500, minTs, maxTs)
+        return buildContextBlocks(entry.label, msgs, entry.hits, contextRadius)
+      })
+      const blocks: ContextBlock[] = perTalkerBlocks.flat()
       emitOutput(formatContextBlocks(blocks, fmt, { maxChars, query: parsed.query }), fmt, opts)
       return
     }
@@ -529,7 +743,7 @@ program
 program
   .command('digest')
   .description('聚合近期多个活跃会话的新消息为单份紧凑日报文本')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--since <expr>', '起始时间，如 24h / 7d / YYYY-MM-DD', '24h')
   .option('--until <expr>', '结束时间')
   .option('--type <kind>', '会话类型: all | group | dm | official', 'all')
@@ -544,7 +758,6 @@ program
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
-    const provider = getProvider(src)
     const chatType = safeParseChatType(opts.type, fmt)
     const maxSessions = parseIntArg(opts.maxSessions, 'max-sessions', 1, 200, fmt)
     const maxPerChat = parseIntArg(opts.maxPerChat, 'max-per-chat', 1, 500, fmt)
@@ -565,14 +778,36 @@ program
 
     const chats = opts.chats ? String(opts.chats).split(',').map((s) => s.trim()).filter(Boolean) : undefined
     try {
-      const sections = await collectDigestSections({
-        sinceSec,
-        untilSec,
-        type: chatType,
-        chats,
-        maxSessions,
-        maxPerChat,
-      }, provider)
+      let sections: DigestSection[] = []
+      if (src === 'all') {
+        const active = getActiveSources('all')
+        const perSource = await Promise.all(
+          active.map(async (s) => ({
+            source: s,
+            sections: await collectDigestSections(
+              { sinceSec, untilSec, type: chatType, chats, maxSessions, maxPerChat },
+              getProvider(s),
+            ).catch(() => [] as DigestSection[]),
+          })),
+        )
+        for (const group of perSource) {
+          const prefix = sourcePrefix(group.source)
+          for (const sec of group.sections) {
+            sections.push({ ...sec, chat: `${prefix}${sec.chat}` })
+          }
+        }
+        sections.sort((a, b) => b.lastTimestamp - a.lastTimestamp)
+        sections = sections.slice(0, maxSessions)
+      } else {
+        sections = await collectDigestSections({
+          sinceSec,
+          untilSec,
+          type: chatType,
+          chats,
+          maxSessions,
+          maxPerChat,
+        }, getProvider(src))
+      }
       const rendered = formatDigest(sections, fmt, {
         maxChars,
         showId: Boolean(opts.showId),
@@ -588,7 +823,7 @@ program
 program
   .command('mirror')
   .description('增量同步聊天记录为按会话/月份组织的本地纯文本镜像目录（自动防写入 Git 仓库）')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .requiredOption('--out <dir>', '外部镜像根目录（如 %LOCALAPPDATA%\\wechat-mirror）')
   .option('--since <expr>', '首次或全量拉取起点，如 30d / YYYY-MM-DD', '30d')
   .option('--until <expr>', '截止时间')
@@ -603,7 +838,6 @@ program
   .action(async (opts) => {
     const outFmt: WxFormat = opts.json ? 'json' : 'text'
     const src = resolveSource(opts.source, outFmt)
-    const provider = getProvider(src)
     const chatType = safeParseChatType(opts.type, outFmt)
     const maxSessions = parseIntArg(opts.maxSessions, 'max-sessions', 1, 500, outFmt)
     const maxPerChat = parseIntArg(opts.maxPerChat, 'max-per-chat', 1, 20000, outFmt)
@@ -624,6 +858,36 @@ program
 
     const chats = opts.chats ? String(opts.chats).split(',').map((s) => s.trim()).filter(Boolean) : undefined
     try {
+      if (src === 'all') {
+        const active = getActiveSources('all')
+        const reports = await Promise.all(
+          active.map(async (s) => ({
+            source: s,
+            report: await runMirror({
+              outDir: join(String(opts.out), s),
+              sinceSec,
+              untilSec,
+              type: chatType,
+              chats,
+              maxSessions,
+              maxPerChat,
+              format: fileFmt as MirrorFormat,
+              full: Boolean(opts.full),
+              allowGitRepo: Boolean(opts.allowGitRepo),
+            }, getProvider(s)),
+          })),
+        )
+        if (opts.json) {
+          console.log(JSON.stringify({ success: true, sources: Object.fromEntries(reports.map((r) => [r.source, r.report])) }, null, 2))
+        } else {
+          for (const r of reports) {
+            console.log(
+              `mirror (${r.source}): OK | 会话=${r.report.sessionsProcessed} | 新增=${r.report.newMessagesWritten} | 更新文件=${r.report.filesWritten.length} | 索引=${r.report.indexPath}`,
+            )
+          }
+        }
+        return
+      }
       const report = await runMirror({
         outDir: String(opts.out),
         sinceSec,
@@ -635,7 +899,7 @@ program
         format: fileFmt as MirrorFormat,
         full: Boolean(opts.full),
         allowGitRepo: Boolean(opts.allowGitRepo),
-      }, provider)
+      }, getProvider(src))
       if (opts.json) {
         console.log(JSON.stringify(report, null, 2))
       } else {
@@ -651,7 +915,7 @@ program
 program
   .command('stats [talker]')
   .description('查看全库或指定会话的活跃度、消息类型与发言分布画像')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--since <expr>', '统计起点（指定 talker 时生效）')
   .option('--until <expr>', '统计终点（指定 talker 时生效）')
   .option('-n, --limit <number>', '单会话最大采样消息数', '2000')
@@ -661,12 +925,30 @@ program
   .action(async (talkerInput: string | undefined, opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
-    const provider = getProvider(src)
     const limit = parseIntArg(opts.limit, 'limit', 1, 20000, fmt)
     await ensureConfigured(src, fmt)
 
     if (!talkerInput) {
-      const detailed = await provider.listSessionsDetailed(undefined, 1000)
+      if (src === 'all') {
+        const active = getActiveSources('all')
+        const results = await Promise.all(
+          active.map(async (s) => ({
+            source: s,
+            detailed: await getProvider(s).listSessionsDetailed(undefined, 1000),
+          })),
+        )
+        const combined = results.flatMap((r) =>
+          r.detailed.failure
+            ? []
+            : r.detailed.sessions.map((sess) => ({ ...sess, displayName: `${sourcePrefix(r.source)}${sess.displayName || sess.username}` })),
+        )
+        if (combined.length === 0 && results.every((r) => r.detailed.failure)) {
+          failAndExit('READ_FAILED', '微信与企业微信会话列表均读取失败', fmt)
+        }
+        emitOutput(formatGlobalStats(computeGlobalStats(combined), fmt), fmt, opts)
+        return
+      }
+      const detailed = await getProvider(src).listSessionsDetailed(undefined, 1000)
       if (detailed.failure) {
         const hint = src === 'wecom' ? 'wecom ready' : 'wx ready'
         failAndExit('READ_FAILED', `${detailed.failure.message}（建议运行 ${hint}）`, fmt)
@@ -685,13 +967,7 @@ program
       failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
     }
 
-    let resolved
-    try {
-      resolved = await resolveWxTalker(talkerInput, provider)
-    } catch (e: any) {
-      failAndExit('TALKER_RESOLUTION_FAILED', String(e?.message || e), fmt)
-    }
-
+    const { provider, resolved } = await resolveTalkerForSource(talkerInput, src, fmt)
     const messages = sinceSec !== undefined || untilSec !== undefined
       ? await provider.getMessagesInRange(resolved.talker, limit, sinceSec, untilSec)
       : await provider.getMessages(resolved.talker, limit, 0)
@@ -701,31 +977,58 @@ program
 
 program
   .command('media <talker>')
-  .description('提取指定会话的图片/文档/语音到本地安全目录并返回可读绝对路径清单')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .description('提取或定位指定会话的媒体（个人微信解密导出；企业微信定位 Cache 明文路径）')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('-n, --limit <number>', '扫描最近多少条消息的媒体', '100')
-  .option('--full-images', '尝试解密高清原图')
-  .option('--out <dir>', '外部输出目录（默认落在 %LOCALAPPDATA%\\agent-wechat-flow\\media）')
+  .option('--full-images', '尝试解密高清原图（仅个人微信）')
+  .option('--out <dir>', '外部输出目录（企微省略时直接返回原始 Cache 绝对路径）')
   .option('--allow-git-repo', '显式允许写入 Git 仓库')
   .option('--format <fmt>', '输出格式: text | json', 'text')
   .action(async (talkerInput: string, opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
-    if (src === 'wecom') {
-      failAndExit(
-        'UNSUPPORTED_OPERATION',
-        '企业微信媒体文件以明文/原生缓存存放在 WXWork 账号目录下，请先通过 wecom read "<会话>" 查看文件名并按需定位，暂不通过 media 命令批解密',
-        fmt,
-      )
-    }
     const limit = parseIntArg(opts.limit, 'limit', 1, 5000, fmt)
     await ensureConfigured(src, fmt)
 
-    let resolved
-    try {
-      resolved = await resolveWxTalker(talkerInput, chatService)
-    } catch (e: any) {
-      failAndExit('TALKER_RESOLUTION_FAILED', String(e?.message || e), fmt)
+    const { source: resolvedSrc, resolved } = await resolveTalkerForSource(talkerInput, src, fmt)
+
+    if (resolvedSrc === 'wecom') {
+      const messages = await wecomService.getMessages(resolved.talker, limit, 0)
+      let accountRoot = ''
+      try {
+        accountRoot = await wecomService.getAccountRoot()
+      } catch (e: any) {
+        failAndExit('MEDIA_LOCATE_FAILED', String(e?.message || e), fmt)
+      }
+      const located = locateWecomMedia(accountRoot, messages)
+      let finalItems: Array<{ localId: number; createTime: number; kind: string; name?: string; path: string; sizeBytes: number; matchedBy: string; copiedPath?: string }> = located.items
+      let outDir: string | undefined
+      if (opts.out && located.items.length > 0) {
+        try {
+          outDir = assertSafeOutputPath(String(opts.out), { allowGitRepo: Boolean(opts.allowGitRepo) })
+          finalItems = copyMatchedWecomMedia(located.items, outDir)
+        } catch (e: any) {
+          failAndExit('UNSAFE_OUTPUT_PATH', String(e?.message || e), fmt)
+        }
+      }
+      if (fmt === 'json' || fmt === 'jsonl') {
+        console.log(JSON.stringify({
+          success: true,
+          source: 'wecom',
+          talker: resolved.displayName,
+          ...(outDir ? { outDir } : {}),
+          count: finalItems.length,
+          items: finalItems,
+        }, null, 2))
+        return
+      }
+      if (finalItems.length === 0) {
+        console.log(`[企微:${resolved.displayName}] 最近 ${limit} 条消息中未在本地 Cache 目录匹配到实体文件（可能尚未在客户端点击下载查看）`)
+        return
+      }
+      const lines = finalItems.map((it, i) => `${String(i + 1).padStart(2)}. [${it.kind}] ${it.name ? `${it.name} -> ` : ''}${it.copiedPath || it.path} (${it.matchedBy})`)
+      console.log(`[企微:${resolved.displayName}] 已定位 ${finalItems.length} 项本地媒体${outDir ? ` (已拷贝至 ${outDir})` : ''}:\n${lines.join('\n')}`)
+      return
     }
 
     let targetDir: string
@@ -758,6 +1061,7 @@ program
     if (fmt === 'json' || fmt === 'jsonl') {
       console.log(JSON.stringify({
         success: true,
+        source: 'wechat',
         talker: resolved.displayName,
         outDir: targetDir,
         count: items.length,
@@ -775,21 +1079,198 @@ program
   })
 
 program
+  .command('members <group>')
+  .description('查看企业微信群聊活跃成员名单、群昵称与部门职务映射')
+  .option('-n, --limit <number>', '最多展示成员数', '100')
+  .option('--format <fmt>', '输出格式: text | md | json', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action(async (groupInput: string, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const limit = parseIntArg(opts.limit, 'limit', 1, 2000, fmt)
+    let resolved: ResolvedTalker
+    try {
+      resolved = await resolveWxTalker(groupInput, wecomService)
+    } catch (e: any) {
+      failAndExit('TALKER_RESOLUTION_FAILED', String(e?.message || e), fmt)
+    }
+    const members = (await wecomService.listConversationMembers(resolved.talker)).slice(0, limit)
+    if (fmt === 'json' || fmt === 'jsonl') {
+      emitOutput(JSON.stringify({ talker: resolved.displayName, count: members.length, members }, null, 2), fmt, opts)
+      return
+    }
+    if (fmt === 'md') {
+      const rows = [
+        `# 群成员名录: ${resolved.displayName} (${members.length})`,
+        '',
+        '| 序号 | 姓名 | 群昵称 | 部门 | 职务 | 发言数 |',
+        '| --- | --- | --- | --- | --- | ---: |',
+        ...members.map((m, i) => `| ${i + 1} | ${m.name} | ${m.groupNickname || '-'} | ${m.department || '-'} | ${m.position || '-'} | ${m.messageCount} |`),
+      ]
+      emitOutput(rows.join('\n'), fmt, opts)
+      return
+    }
+    const lines = [`[群成员] ${resolved.displayName} (${members.length} 人)`]
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i]
+      const meta = [m.groupNickname ? `群昵称=${m.groupNickname}` : '', m.department || '', m.position || ''].filter(Boolean).join(' · ')
+      lines.push(`${String(i + 1).padStart(2)}. ${m.name}${meta ? ` (${meta})` : ''} | 发言=${m.messageCount}`)
+    }
+    emitOutput(lines.join('\n'), fmt, opts)
+  })
+
+program
+  .command('org [keyword]')
+  .description('查询企业微信本地通讯录组织架构（部门与同事清单）')
+  .option('-n, --limit <number>', '最多返回条数', '50')
+  .option('--format <fmt>', '输出格式: text | md | json', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action(async (keyword: string | undefined, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const limit = parseIntArg(opts.limit, 'limit', 1, 2000, fmt)
+    const rows = await wecomService.listOrganization(keyword, limit)
+    if (fmt === 'json' || fmt === 'jsonl') {
+      emitOutput(JSON.stringify({ keyword: keyword || '', count: rows.length, members: rows }, null, 2), fmt, opts)
+      return
+    }
+    if (fmt === 'md') {
+      const lines = [
+        `# 组织架构${keyword ? ` (${keyword})` : ''} (${rows.length})`,
+        '',
+        '| 序号 | 姓名 | 部门 | 职务 |',
+        '| --- | --- | --- | --- |',
+        ...rows.map((r, i) => `| ${i + 1} | ${r.name} | ${r.department || '-'} | ${r.position || '-'} |`),
+      ]
+      emitOutput(lines.join('\n'), fmt, opts)
+      return
+    }
+    const lines = [`[组织架构${keyword ? ` · ${keyword}` : ''}] 共 ${rows.length} 人`]
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]
+      lines.push(`${String(i + 1).padStart(2)}. ${r.name} | ${r.department || '未分配部门'}${r.position ? ` · ${r.position}` : ''}`)
+    }
+    emitOutput(lines.join('\n'), fmt, opts)
+  })
+
+program
+  .command('briefing')
+  .description('跨微信+企业微信自动提取近期@提及、决策拍板、阻塞异常与待办简报')
+  .option('--source <src>', '数据源: wechat | wecom | all')
+  .option('--since <expr>', '起始时间，如 24h / 7d / YYYY-MM-DD', '24h')
+  .option('--until <expr>', '结束时间')
+  .option('--type <kind>', '会话类型: all | group | dm | official', 'all')
+  .option('--chats <list>', '仅聚合指定会话（显示名或 ID 子串，逗号分隔）')
+  .option('--max-sessions <number>', '最多采样活跃会话数', '15')
+  .option('--max-per-chat <number>', '每会话最多采样条数', '50')
+  .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '16000')
+  .option('--format <fmt>', '输出格式: text | md | json', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action(async (opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const src = resolveSource(opts.source, fmt)
+    const chatType = safeParseChatType(opts.type, fmt)
+    const maxSessions = parseIntArg(opts.maxSessions, 'max-sessions', 1, 200, fmt)
+    const maxPerChat = parseIntArg(opts.maxPerChat, 'max-per-chat', 1, 500, fmt)
+    const maxChars = parseIntArg(opts.maxChars, 'max-chars', 0, 500_000, fmt)
+
+    let sinceSec: number
+    let untilSec: number | undefined
+    try {
+      sinceSec = parseSinceToTimestamp(String(opts.since || '24h'))
+      if (opts.until) untilSec = parseUntilToTimestamp(String(opts.until))
+    } catch (e: any) {
+      failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+    }
+    if (untilSec !== undefined && sinceSec > untilSec) {
+      failAndExit('INVALID_ARGUMENT', '--since 不能晚于 --until', fmt)
+    }
+    await ensureConfigured(src, fmt)
+
+    const sources: BriefingSourceInput[] = getActiveSources(src).map((s) => ({
+      sourceLabel: s === 'wecom' ? '企微' : '微信',
+      provider: getProvider(s),
+    }))
+    const chats = opts.chats ? String(opts.chats).split(',').map((s) => s.trim()).filter(Boolean) : undefined
+    try {
+      const report = await collectBriefing(sources, {
+        sinceSec,
+        untilSec,
+        type: chatType,
+        chats,
+        maxSessions,
+        maxPerChat,
+      })
+      emitOutput(formatBriefing(report, fmt, { maxChars }), fmt, opts)
+    } catch (e: any) {
+      failAndExit('BRIEFING_FAILED', String(e?.message || e), fmt)
+    }
+  })
+
+program
+  .command('watch')
+  .description('实时只读流式监听新消息（支持按会话、关键词过滤与 JSONL 事件流）')
+  .option('--source <src>', '数据源: wechat | wecom | all')
+  .option('--chats <list>', '仅监听指定会话（显示名或 ID 子串，逗号分隔）')
+  .option('-k, --keyword <keyword>', '仅输出包含该关键词的消息')
+  .option('--since <expr>', '回溯起点（如 10m），省略则从当前时刻起监听')
+  .option('--interval <sec>', '轮询间隔秒数', '3')
+  .option('--duration <sec>', '持续时长秒数（到达后自动退出）')
+  .option('--once', '仅拉取一轮即退出（适合脚本检查）')
+  .option('--format <fmt>', '输出格式: text | jsonl', 'text')
+  .action(async (opts) => {
+    const fmt = safeParseFormat(opts.format)
+    if (fmt !== 'text' && fmt !== 'jsonl') {
+      failAndExit('INVALID_ARGUMENT', 'watch --format 仅支持 text 或 jsonl', fmt)
+    }
+    const src = resolveSource(opts.source, fmt)
+    await ensureConfigured(src, fmt)
+
+    let sinceSec: number | undefined
+    if (opts.since) {
+      try {
+        sinceSec = parseSinceToTimestamp(String(opts.since))
+      } catch (e: any) {
+        failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+      }
+    }
+    const intervalSec = parseIntArg(opts.interval, 'interval', 1, 300, fmt)
+    const durationSec = opts.duration !== undefined ? parseIntArg(opts.duration, 'duration', 1, 86400, fmt) : undefined
+    const chats = opts.chats ? String(opts.chats).split(',').map((s) => s.trim()).filter(Boolean) : undefined
+    const sources: WatchSourceEntry[] = getActiveSources(src).map((s) => ({
+      sourceLabel: s === 'wecom' ? '企微' : '微信',
+      provider: getProvider(s),
+      isWecom: s === 'wecom',
+    }))
+    await runWatch({
+      sources,
+      chats,
+      keyword: opts.keyword ? String(opts.keyword) : undefined,
+      sinceSec,
+      intervalSec,
+      durationSec,
+      once: Boolean(opts.once),
+      format: fmt,
+    })
+  })
+
+program
   .command('clean')
   .description('清理临时缓存（如企业微信本地只读解密快照与索引缓存；不删除已保存的 DPAPI 密钥）')
-  .option('--source <src>', '数据源: wechat | wecom')
+  .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--format <fmt>', '输出格式: text | json', 'text')
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
-    if (src === 'wecom') {
+    if (src === 'wecom' || src === 'all') {
       wecomService.clearCache()
       const snap = await cleanWecomSnapshot()
       const idxRemoved = cleanWecomSearchIndex()
       if (fmt === 'json' || fmt === 'jsonl') {
-        console.log(JSON.stringify({ success: true, source: 'wecom', snapshotRemoved: snap.removed, indexRemoved: idxRemoved }, null, 2))
+        console.log(JSON.stringify({ success: true, source: src, snapshotRemoved: snap.removed, indexRemoved: idxRemoved }, null, 2))
       } else {
-        console.log(`clean (wecom): OK | snapshot=${snap.removed ? 'removed' : 'none'} | index=${idxRemoved ? 'removed' : 'none'}`)
+        console.log(`clean (${src}): OK | snapshot=${snap.removed ? 'removed' : 'none'} | index=${idxRemoved ? 'removed' : 'none'}`)
       }
       return
     }

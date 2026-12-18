@@ -3,7 +3,7 @@ name = "wecom-bridge"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Read-only Windows WXWork key probe and wxSQLite3 AES-128-CBC snapshot decryptor for agent-wechat-flow"
+description = "Read-only Windows WXWork key probe and wxSQLite3 AES-128-CBC snapshot decryptor for GcWechatAgent"
 
 [dependencies]
 aes = "0.8"

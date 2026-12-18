@@ -1,9 +1,11 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { ChatSession, Contact, Message } from '../types.js'
 import { classifyChatType, compactText } from '../wx/format.js'
 import { openSqliteDb, type NodeSqliteDatabase } from './nodeSqlite.js'
 import {
   cleanReadableText,
+  decodeDocumentConversationMeta,
   decodeWecomMessagePayload,
   decodeWecomUserProfile,
   normalizeWecomTimestampSec,
@@ -17,11 +19,32 @@ export interface WecomDatabasePaths {
 }
 
 export interface WecomContactDetail extends Contact {
+  id?: string
   mobile?: string
   email?: string
   position?: string
   organization?: string
   department?: string
+}
+
+export interface WecomGroupMember {
+  id: string
+  name: string
+  groupNickname?: string
+  department?: string
+  position?: string
+  organization?: string
+  messageCount: number
+}
+
+export interface WecomOrgMember {
+  id: string
+  name: string
+  department: string
+  position?: string
+  organization?: string
+  email?: string
+  mobile?: string
 }
 
 export interface WecomDirectoryIndex {
@@ -36,6 +59,20 @@ export interface WecomDirectoryIndex {
 
 export interface WecomMessageWithSender extends Message {
   senderDisplay?: string
+  mediaHints?: string[]
+  mediaSize?: number
+}
+
+export interface WecomIndexableRow {
+  localId: number
+  talker: string
+  displayName: string
+  kind: string
+  sender: string
+  createTime: number
+  contentType: number
+  mediaKind: string | null
+  body: string
 }
 
 interface RawMsgRow {
@@ -109,7 +146,73 @@ export function inferWecomSelfId(conversationIds: Iterable<string>, accountId?: 
   return ranked[0][0]
 }
 
+function computeDirStamp(paths: WecomDatabasePaths, accountId?: string | null): string {
+  const stamp = (p?: string) => {
+    if (!p || !existsSync(p)) return '-'
+    try {
+      const st = statSync(p, { bigint: true })
+      return `${st.size}:${st.mtimeNs}`
+    } catch {
+      return '-'
+    }
+  }
+  return `v2|${accountId || ''}|${stamp(paths.user)}|${stamp(paths.session)}`
+}
+
+interface SerializedDirCache {
+  stamp: string
+  selfId: string | null
+  participants: Array<[string, string]>
+  participantPriorities: Array<[string, number]>
+  conversations: Array<[string, string]>
+  conversationMembers: Array<[string, Array<[string, string]>]>
+  unreadCounts: Array<[string, number]>
+  contacts: WecomContactDetail[]
+}
+
+function tryLoadDirCache(paths: WecomDatabasePaths, accountId?: string | null): WecomDirectoryIndex | null {
+  try {
+    const cacheFile = join(dirname(paths.message), '.dir-cache.json')
+    if (!existsSync(cacheFile)) return null
+    const raw = JSON.parse(readFileSync(cacheFile, 'utf8')) as SerializedDirCache
+    if (!raw || raw.stamp !== computeDirStamp(paths, accountId)) return null
+    return {
+      selfId: raw.selfId,
+      participants: new Map(raw.participants),
+      participantPriorities: new Map(raw.participantPriorities),
+      conversations: new Map(raw.conversations),
+      conversationMembers: new Map(raw.conversationMembers.map(([k, arr]) => [k, new Map(arr)])),
+      unreadCounts: new Map(raw.unreadCounts),
+      contacts: raw.contacts,
+    }
+  } catch {
+    return null
+  }
+}
+
+function saveDirCache(paths: WecomDatabasePaths, accountId: string | null | undefined, dir: WecomDirectoryIndex): void {
+  try {
+    const cacheFile = join(dirname(paths.message), '.dir-cache.json')
+    const payload: SerializedDirCache = {
+      stamp: computeDirStamp(paths, accountId),
+      selfId: dir.selfId,
+      participants: [...dir.participants.entries()],
+      participantPriorities: [...dir.participantPriorities.entries()],
+      conversations: [...dir.conversations.entries()],
+      conversationMembers: [...dir.conversationMembers.entries()].map(([k, m]) => [k, [...m.entries()]]),
+      unreadCounts: [...dir.unreadCounts.entries()],
+      contacts: dir.contacts,
+    }
+    writeFileSync(cacheFile, JSON.stringify(payload), 'utf8')
+  } catch {
+    // non-fatal disk cache write
+  }
+}
+
 export function loadWecomDirectory(paths: WecomDatabasePaths, accountId?: string | null): WecomDirectoryIndex {
+  const cached = tryLoadDirCache(paths, accountId)
+  if (cached) return cached
+
   const participants = new Map<string, string>()
   const participantPriorities = new Map<string, number>()
   const conversations = new Map<string, string>()
@@ -192,6 +295,7 @@ export function loadWecomDirectory(paths: WecomDatabasePaths, accountId?: string
             (v): v is string => Boolean(v),
           )
           contactsById.set(id, {
+            id,
             username: accountId && id === accountId ? id : `S:${accountId || 'me'}_${id}`,
             displayName: display,
             nickname: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
@@ -220,15 +324,16 @@ export function loadWecomDirectory(paths: WecomDatabasePaths, accountId?: string
     }
   }
 
-  // 2. session.db -> conversation_table, conversation_user_table, unread_conversation_table
+  // 2. session.db -> conversation_table (including M: doc/journal metadata), conversation_user_table, unread_conversation_table
   if (paths.session && existsSync(paths.session)) {
     const db = openSqliteDb(paths.session, true)
     try {
       if (tableExists(db, 'conversation_table')) {
         const cols = getColumns(db, 'conversation_table')
         const remarkExpr = cols.has('roomname_remark') ? 'roomname_remark' : "''"
+        const typeContentExpr = cols.has('type_content') ? 'type_content' : 'NULL'
         const rows = db
-          .prepare(`SELECT id, name, ${remarkExpr} AS remarkName FROM conversation_table`)
+          .prepare(`SELECT id, name, ${remarkExpr} AS remarkName, ${typeContentExpr} AS typeContent FROM conversation_table`)
           .all()
         for (const r of rows) {
           const cid = String(r.id || '').trim()
@@ -239,6 +344,13 @@ export function loadWecomDirectory(paths: WecomDatabasePaths, accountId?: string
             conversations.set(cid, title)
             if (cid.startsWith('O:') || cid.startsWith('M:')) {
               setPriority(participants, participantPriorities, cid.slice(2), title, 95)
+            }
+          } else if (cid.startsWith('M:') && r.typeContent) {
+            const docMeta = decodeDocumentConversationMeta(cid, toBytes(r.typeContent))
+            if (docMeta) {
+              const label = docMeta.isReport ? `[汇报] ${docMeta.title}` : `[文档] ${docMeta.title}`
+              conversations.set(cid, label)
+              setPriority(participants, participantPriorities, cid.slice(2), docMeta.isReport ? '汇报提醒' : '文档通知', 105)
             }
           }
         }
@@ -294,7 +406,6 @@ export function loadWecomDirectory(paths: WecomDatabasePaths, accountId?: string
 
   const selfId = inferWecomSelfId(convIdsForSelf, accountId)
 
-  // Build final contact list (rewrite username cleanly with inferred selfId for direct chats)
   const contacts: WecomContactDetail[] = []
   for (const [id, c] of contactsById.entries()) {
     if (selfId && id === selfId) continue
@@ -303,7 +414,6 @@ export function loadWecomDirectory(paths: WecomDatabasePaths, accountId?: string
       username: selfId ? `S:${selfId}_${id}` : c.username,
     })
   }
-  // Also include named group conversations in contacts list so resolver / `contacts --type group` finds them
   for (const [cid, name] of conversations.entries()) {
     if (!cid.startsWith('R:')) continue
     contacts.push({
@@ -313,7 +423,7 @@ export function loadWecomDirectory(paths: WecomDatabasePaths, accountId?: string
     })
   }
 
-  return {
+  const result: WecomDirectoryIndex = {
     selfId,
     participants,
     participantPriorities,
@@ -322,6 +432,8 @@ export function loadWecomDirectory(paths: WecomDatabasePaths, accountId?: string
     unreadCounts,
     contacts,
   }
+  saveDirCache(paths, accountId, result)
+  return result
 }
 
 export function resolveConversationTitle(cid: string, dir: WecomDirectoryIndex): string {
@@ -329,8 +441,7 @@ export function resolveConversationTitle(cid: string, dir: WecomDirectoryIndex):
   const scoped = dir.conversationMembers.get(cid)
 
   if (cid.startsWith('S:') || cid.startsWith('T:')) {
-    const prefixLen = 2
-    const ids = cid.slice(prefixLen).split('_').filter(Boolean)
+    const ids = cid.slice(2).split('_').filter(Boolean)
     const peers = dir.selfId ? ids.filter((id) => id !== dir.selfId) : ids
     const lookupIds = peers.length > 0 ? peers : ids
     const names = lookupIds
@@ -387,6 +498,8 @@ function rowToMessage(row: RawMsgRow, dir: WecomDirectoryIndex): WecomMessageWit
     parsedContent: text,
     mediaType: decoded.mediaType,
     mediaFileName: decoded.mediaFileName,
+    mediaHints: decoded.mediaHints,
+    mediaSize: decoded.size,
     appTitle: decoded.appTitle,
     appDescription: decoded.appDescription,
     appUrl: decoded.appUrl,
@@ -408,6 +521,21 @@ export class WecomStore {
     return this.dir
   }
 
+  getMessageTableStats(): { count: number; maxMessageId: number } {
+    const db = openSqliteDb(this.paths.message, true)
+    try {
+      const row = db
+        .prepare('SELECT COUNT(*) AS cnt, COALESCE(MAX(message_id), 0) AS maxId FROM message_table')
+        .get()
+      return {
+        count: Number(row?.cnt ?? 0),
+        maxMessageId: Number(row?.maxId ?? 0),
+      }
+    } finally {
+      db.close()
+    }
+  }
+
   listSessions(keyword?: string, limit = 500): ChatSession[] {
     const db = openSqliteDb(this.paths.message, true)
     try {
@@ -417,7 +545,6 @@ export class WecomStore {
         : ''
       const voiceCol = hasVoice ? 'v.vtext AS voiceText' : 'NULL AS voiceText'
 
-      // One fast pass: grab latest message_id per conversation, then join back for summary
       const rows = db
         .prepare(
           `SELECT CAST(m.message_id AS TEXT) AS messageId,
@@ -499,7 +626,81 @@ export class WecomStore {
     return items.slice(0, limit)
   }
 
-  getMessages(talker: string, limit = 50, offset = 0): Message[] {
+  listConversationMembers(talker: string): WecomGroupMember[] {
+    const counts = new Map<string, number>()
+    const db = openSqliteDb(this.paths.message, true)
+    try {
+      const rows = db
+        .prepare('SELECT CAST(sender_id AS TEXT) AS sid, COUNT(*) AS cnt FROM message_table WHERE conversation_id = ? GROUP BY sender_id')
+        .all(talker)
+      for (const r of rows) {
+        const sid = String(r.sid || '').trim()
+        if (sid && sid !== '0') counts.set(sid, Number(r.cnt || 0))
+      }
+    } finally {
+      db.close()
+    }
+
+    const contactById = new Map<string, WecomContactDetail>()
+    for (const c of this.dir.contacts) {
+      if (c.id) contactById.set(c.id, c)
+    }
+
+    const scoped = this.dir.conversationMembers.get(talker)
+    const memberIds = new Set<string>([...counts.keys()])
+    if (scoped) {
+      for (const uid of scoped.keys()) memberIds.add(uid)
+    }
+
+    const members: WecomGroupMember[] = []
+    for (const id of memberIds) {
+      const detail = contactById.get(id)
+      const isSelf = this.dir.selfId && id === this.dir.selfId
+      const name = isSelf
+        ? `${this.dir.participants.get(id) || '我'} (我)`
+        : (this.dir.participants.get(id) || scoped?.get(id) || id)
+      const gNick = scoped?.get(id)
+      members.push({
+        id,
+        name,
+        groupNickname: gNick && gNick !== name ? gNick : undefined,
+        department: detail?.department,
+        position: detail?.position,
+        organization: detail?.organization,
+        messageCount: counts.get(id) || 0,
+      })
+    }
+
+    members.sort((a, b) => (b.messageCount - a.messageCount) || a.name.localeCompare(b.name))
+    return members
+  }
+
+  listOrganization(keyword?: string, limit = 500): WecomOrgMember[] {
+    const out: WecomOrgMember[] = []
+    const kw = keyword ? keyword.trim().toLowerCase() : ''
+
+    for (const c of this.dir.contacts) {
+      if (c.type !== 'dm' || !c.id) continue
+      const dept = c.department || (c.organization ? `外部联系人/${c.organization}` : '未分配部门')
+      if (kw) {
+        const hay = `${c.displayName} ${dept} ${c.position || ''} ${c.organization || ''}`.toLowerCase()
+        if (!hay.includes(kw)) continue
+      }
+      out.push({
+        id: c.id,
+        name: c.displayName,
+        department: dept,
+        position: c.position,
+        organization: c.organization,
+        email: c.email,
+        mobile: c.mobile,
+      })
+    }
+    out.sort((a, b) => a.department.localeCompare(b.department) || a.name.localeCompare(b.name))
+    return out.slice(0, limit)
+  }
+
+  getMessages(talker: string, limit = 50, offset = 0): WecomMessageWithSender[] {
     const db = openSqliteDb(this.paths.message, true)
     try {
       const hasVoice = tableExists(db, 'msg_voice2text')
@@ -508,7 +709,6 @@ export class WecomStore {
         : ''
       const voiceCol = hasVoice ? 'v.vtext AS voiceText' : 'NULL AS voiceText'
 
-      // Fetch latest `limit` messages (desc -> reverse to asc) so `wx read` sees most recent context
       const rows = db
         .prepare(
           `SELECT CAST(m.message_id AS TEXT) AS messageId,
@@ -551,7 +751,7 @@ export class WecomStore {
     }
   }
 
-  getMessagesInRange(talker: string, limit = 500, startSec?: number, endSec?: number): Message[] {
+  getMessagesInRange(talker: string, limit = 500, startSec?: number, endSec?: number): WecomMessageWithSender[] {
     const db = openSqliteDb(this.paths.message, true)
     try {
       const sample = db.prepare('SELECT MAX(send_time) AS maxTs FROM message_table').get()
@@ -617,20 +817,7 @@ export class WecomStore {
     }
   }
 
-  /**
-   * Streams decoded rows for building the local search index.
-   */
-  extractAllIndexableRows(): Array<{
-    localId: number
-    talker: string
-    displayName: string
-    kind: string
-    sender: string
-    createTime: number
-    contentType: number
-    mediaKind: string | null
-    body: string
-  }> {
+  private extractRowsWithWhere(whereClause: string, params: unknown[]): WecomIndexableRow[] {
     const db = openSqliteDb(this.paths.message, true)
     try {
       const hasVoice = tableExists(db, 'msg_voice2text')
@@ -650,22 +837,13 @@ export class WecomStore {
                   ${voiceCol}
            FROM message_table m
            ${voiceJoin}
+           ${whereClause}
            ORDER BY m.send_time ASC, m.message_id ASC`,
         )
-        .all()
+        .all(...params)
 
       const titleCache = new Map<string, { displayName: string; kind: string }>()
-      const out: Array<{
-        localId: number
-        talker: string
-        displayName: string
-        kind: string
-        sender: string
-        createTime: number
-        contentType: number
-        mediaKind: string | null
-        body: string
-      }> = []
+      const out: WecomIndexableRow[] = []
 
       for (const r of rows) {
         const cid = String(r.conversationId || '').trim()
@@ -706,5 +884,13 @@ export class WecomStore {
     } finally {
       db.close()
     }
+  }
+
+  extractAllIndexableRows(): WecomIndexableRow[] {
+    return this.extractRowsWithWhere('', [])
+  }
+
+  extractIndexableRowsSince(minMessageId: number): WecomIndexableRow[] {
+    return this.extractRowsWithWhere('WHERE m.message_id > ?', [minMessageId])
   }
 }
