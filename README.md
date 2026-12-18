@@ -1,6 +1,30 @@
-# agent-wechat-flow（CLI-First 微信本地只读数据引擎）
+# agent-wechat-flow（CLI-First 微信 & 企业微信本地只读数据引擎）
 
-> 本仓库基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli)（[MIT License](./LICENSE)）深度二次开发：彻底摆脱 MCP 常驻 Schema 负担，提供零噪声全局命令 `wx` / `agent-wechat`、一键自愈（`wx ready`）、上下文搜索（`wx grep -C`）、多会话日报聚合（`wx digest`）、增量 Markdown 本地镜像（`wx mirror`）、统计画像（`wx stats`）、媒体提取（`wx media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
+> 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**与**企业微信（`wecom` / `wx --source wecom`）**本地只读查询——无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、上下文检索（`grep -C`）、多会话日报聚合（`digest`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
+
+## Windows 3 步快速上手
+
+1. **克隆仓库**（需要 Node.js 22.13+；若需构建企业微信原生桥接器，还需 Rust 工具链与 Visual Studio C++ Build Tools）：
+
+```powershell
+git clone https://github.com/linxi27667/agent-wechat-flow.git
+cd agent-wechat-flow
+```
+
+2. **一键初始化环境**（安装依赖、编译 TypeScript 与 `wecom-bridge.exe`、生成 `wx` / `wecom` / `agent-wechat` 全局命令并安装 Skill）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup-wecom.ps1
+```
+
+3. **保持微信 / 企业微信客户端已登录，执行自检与取钥**：
+
+```powershell
+wx ready       # 个人微信环境自愈 + 取钥 + 建全文索引
+wecom ready    # 企业微信 DPAPI 取钥 + 快照解密 + 建全文索引
+```
+
+### 个人微信（`wx` / `--source wechat`）
 
 ```powershell
 wx ready                                              # 一键补齐 venv / 内存扫描取钥 / 建全文索引
@@ -15,6 +39,34 @@ wx stats "联系人或群名"                               # 会话活跃度、
 wx media "联系人或群名" -n 100                        # 提取缓存图片/文档/语音并返回绝对路径
 wx raw export "联系人" md                             # 透传调用原版完整命令
 ```
+
+### 企业微信 WXWork 5.x（`wecom` / `wx --source wecom`）
+
+若未运行 `scripts/setup-wecom.ps1`，也可手动构建纯 Rust 原生只读桥接器（生成约 530 KB 的 `native/bin/wecom-bridge.exe`）：
+
+```powershell
+cd native\wecom-bridge
+cargo test
+cargo build --release
+copy target\release\wecom-bridge.exe ..\bin\wecom-bridge.exe
+```
+
+保持企业微信 PC 客户端登录状态，零重启一键取钥（DPAPI 加密缓存至 `%USERPROFILE%\.weflow-cli\wecom-keys.json`）、同步 wxSQLite3 + WAL 快照并建立本地 FTS 索引：
+
+```powershell
+wecom ready                                              # 自动取钥 + DPAPI缓存 + 解密同步 + 建全文索引
+wecom doctor                                             # 脱敏自检（零密钥/聊天正文输出）
+wecom ls -n 20 --since 7d                                # 列出最近活跃单聊/群聊/应用通知
+wecom contacts -k "姓名或部门"                           # 查企业微信通讯录（自动解析部门与职位）
+wecom read "联系人或群名" -n 50                          # 读会话（含语音转文字、文件与富文本）
+wecom grep "关键词" -C 2 --since 30d                     # 跨全部历史消息毫秒搜索（支持中文任意子串）
+wecom digest --since 24h                                 # 聚合企微近期活跃会话
+wecom mirror --out "%LOCALAPPDATA%\wecom-mirror" --since 30d --format md
+wecom stats                                              # 企微全库会话/消息统计画像
+wecom clean                                              # 清理临时解密快照与索引缓存（保留 DPAPI 密钥）
+```
+
+> 也可统一通过 `wx --source wecom <cmd>` 调用；`wecom` 仅等价于预置 `WX_SOURCE=wecom` 的快捷入口，完全共用格式器、字数预算与 `.git` 防泄露门禁。
 
 ---
 

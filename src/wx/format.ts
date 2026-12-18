@@ -26,8 +26,18 @@ export function parseChatType(raw: unknown): WxChatType {
 
 export function classifyChatType(username: string): 'group' | 'dm' | 'official' {
   const id = String(username || '').trim()
-  if (id.includes('@chatroom')) return 'group'
-  if (id.startsWith('gh_')) return 'official'
+  if (id.includes('@chatroom') || id.startsWith('R:')) return 'group'
+  if (
+    id.startsWith('gh_') ||
+    id.startsWith('M:') ||
+    id.startsWith('O:') ||
+    id.startsWith('Y:') ||
+    id.startsWith('L:') ||
+    id.startsWith('N:') ||
+    /^(MAIL|FILE|APP)/i.test(id)
+  ) {
+    return 'official'
+  }
   return 'dm'
 }
 

@@ -39,3 +39,33 @@ test('computeTalkerStats 正确统计类型分布、发言排行与日期分布'
   const text = formatTalkerStats(stats, 'text')
   assert.match(text, /采样消息: 3 条/)
 })
+
+test('computeTalkerStats 正确归类企业微信 localType 枚举', () => {
+  const base = Math.floor(new Date(2026, 11, 18, 9, 0, 0).getTime() / 1000)
+  const sampleTypes = [
+    0, 2, 4, 13, 14, 29, 15, 20, 16, 23, 123,
+    1001, 1002, 1006, 1011, 1022, 1052, 1073, 2063,
+  ]
+  const msgs: Message[] = sampleTypes.map((localType, idx) => ({
+    localId: idx + 1,
+    serverId: String(idx + 1),
+    localType,
+    createTime: base + idx * 60,
+    isSend: 0,
+    senderUsername: '1688850000000001',
+    content: '',
+    rawContent: '',
+    parsedContent: '',
+  }))
+  const stats = computeTalkerStats('企微测试群', msgs)
+  assert.equal(stats.totalMessages, sampleTypes.length)
+  assert.equal(stats.byType['文本'], 2)
+  assert.equal(stats.byType['多图/复合消息'], 1)
+  assert.equal(stats.byType['链接/卡片'], 1)
+  assert.equal(stats.byType['图片'], 2)
+  assert.equal(stats.byType['文件'], 2)
+  assert.equal(stats.byType['语音'], 1)
+  assert.equal(stats.byType['视频'], 1)
+  assert.equal(stats.byType['引用回复'], 1)
+  assert.equal(stats.byType['系统/事件'], 8)
+})

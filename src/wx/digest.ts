@@ -10,6 +10,7 @@ import {
   type WxChatType,
   type WxFormat,
 } from './format.js'
+import type { ChatDataProvider } from './provider.js'
 
 export interface DigestOptions {
   sinceSec: number
@@ -28,13 +29,16 @@ export interface DigestSection {
   messages: Message[]
 }
 
-export async function collectDigestSections(opts: DigestOptions): Promise<DigestSection[]> {
+export async function collectDigestSections(
+  opts: DigestOptions,
+  provider: ChatDataProvider = chatService,
+): Promise<DigestSection[]> {
   const maxSessions = opts.maxSessions && opts.maxSessions > 0 ? opts.maxSessions : 15
   const maxPerChat = opts.maxPerChat && opts.maxPerChat > 0 ? opts.maxPerChat : 30
   const typeFilter = opts.type || 'all'
   const chatFilters = (opts.chats || []).map((c) => c.trim().toLowerCase()).filter(Boolean)
 
-  const detailed = await chatService.listSessionsDetailed(undefined, 1000)
+  const detailed = await provider.listSessionsDetailed(undefined, 1000)
   if (detailed.failure) {
     throw new Error(`${detailed.failure.message}${detailed.failure.detail ? ` (${detailed.failure.detail})` : ''}`)
   }
@@ -56,8 +60,14 @@ export async function collectDigestSections(opts: DigestOptions): Promise<Digest
 
   const sections: DigestSection[] = []
   for (const s of candidates) {
-    const res = await chatService.getMessagesWithShards(s.username, maxPerChat, 0, opts.sinceSec)
-    let msgs = res.messages.filter((m) => m.createTime >= opts.sinceSec)
+    let msgs: Message[]
+    if (provider.getMessagesWithShards && opts.untilSec === undefined) {
+      const res = await provider.getMessagesWithShards(s.username, maxPerChat, 0, opts.sinceSec)
+      msgs = res.messages.filter((m) => m.createTime >= opts.sinceSec)
+    } else {
+      msgs = await provider.getMessagesInRange(s.username, maxPerChat, opts.sinceSec, opts.untilSec)
+      msgs = msgs.filter((m) => m.createTime >= opts.sinceSec)
+    }
     if (opts.untilSec !== undefined) {
       msgs = msgs.filter((m) => m.createTime <= opts.untilSec!)
     }

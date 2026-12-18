@@ -63,16 +63,50 @@ export function computeGlobalStats(
 function messageCategory(m: Message): string {
   if (m.mediaType) return m.mediaType
   switch (m.localType) {
-    case 1: return '文本'
-    case 3: return '图片'
-    case 34: return '语音'
-    case 42: return '名片'
-    case 43: return '视频'
-    case 47: return '表情'
-    case 48: return '位置'
-    case 49: return '链接/引用/文件'
-    case 10000: return '系统消息'
-    default: return `其他(${m.localType})`
+    case 0:
+    case 1:
+    case 2:
+      return '文本'
+    case 3:
+    case 14:
+    case 29:
+      return '图片'
+    case 4:
+      return '多图/复合消息'
+    case 13:
+      return '链接/卡片'
+    case 15:
+    case 20:
+      return '文件'
+    case 16:
+    case 34:
+      return '语音'
+    case 23:
+    case 43:
+      return '视频'
+    case 42:
+      return '名片'
+    case 47:
+      return '表情'
+    case 48:
+      return '位置'
+    case 49:
+      return '链接/引用/文件'
+    case 123:
+      return '引用回复'
+    case 1001:
+    case 1002:
+    case 1006:
+    case 1011:
+    case 1022:
+    case 1052:
+    case 1073:
+    case 2063:
+      return '系统/事件'
+    case 10000:
+      return '系统消息'
+    default:
+      return `其他(${m.localType})`
   }
 }
 

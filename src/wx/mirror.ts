@@ -12,6 +12,7 @@ import {
   sanitizeFileName,
   type WxChatType,
 } from './format.js'
+import type { ChatDataProvider } from './provider.js'
 import { assertSafeOutputPath } from './safety.js'
 
 export type MirrorFormat = 'md' | 'text' | 'jsonl'
@@ -282,7 +283,10 @@ export function writeMirrorSnapshot(
   }
 }
 
-export async function runMirror(opts: MirrorRunOptions): Promise<MirrorReport> {
+export async function runMirror(
+  opts: MirrorRunOptions,
+  provider: ChatDataProvider = chatService,
+): Promise<MirrorReport> {
   const absOut = assertSafeOutputPath(opts.outDir, { allowGitRepo: opts.allowGitRepo })
   const statePath = join(absOut, '.wx-mirror-state.json')
   const prevState = loadMirrorState(statePath)
@@ -292,7 +296,7 @@ export async function runMirror(opts: MirrorRunOptions): Promise<MirrorReport> {
   const typeFilter = opts.type || 'all'
   const chatFilters = (opts.chats || []).map((c) => c.trim().toLowerCase()).filter(Boolean)
 
-  const detailed = await chatService.listSessionsDetailed(undefined, 1000)
+  const detailed = await provider.listSessionsDetailed(undefined, 1000)
   if (detailed.failure) {
     throw new Error(`${detailed.failure.message}${detailed.failure.detail ? ` (${detailed.failure.detail})` : ''}`)
   }
@@ -321,7 +325,7 @@ export async function runMirror(opts: MirrorRunOptions): Promise<MirrorReport> {
       ? Math.max(opts.sinceSec, incrementalSince)
       : (incrementalSince ?? opts.sinceSec)
 
-    const messages = await chatService.getMessagesInRange(s.username, maxPerChat, effectiveSince, opts.untilSec)
+    const messages = await provider.getMessagesInRange(s.username, maxPerChat, effectiveSince, opts.untilSec)
     if (messages.length === 0) continue
     inputs.push({
       username: s.username,

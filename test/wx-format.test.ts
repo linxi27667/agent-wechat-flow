@@ -21,10 +21,17 @@ test('parseFormat 校验合法与非法格式', () => {
   assert.throws(() => parseFormat('xml'), /--format/)
 })
 
-test('classifyChatType 正确区分群聊、公众号和单聊', () => {
+test('classifyChatType 正确区分个人微信与企业微信会话类型', () => {
   assert.equal(classifyChatType('123456@chatroom'), 'group')
   assert.equal(classifyChatType('gh_abcdef12345'), 'official')
   assert.equal(classifyChatType('wxid_alice'), 'dm')
+
+  assert.equal(classifyChatType('R:10896200123'), 'group')
+  assert.equal(classifyChatType('S:1001_1002'), 'dm')
+  assert.equal(classifyChatType('T:78813001'), 'dm')
+  assert.equal(classifyChatType('M:9001'), 'official')
+  assert.equal(classifyChatType('O:5001'), 'official')
+  assert.equal(classifyChatType('Y:100'), 'official')
 })
 
 test('parseSinceToTimestamp 支持相对时间、日期、日期时间和 Unix 秒', () => {

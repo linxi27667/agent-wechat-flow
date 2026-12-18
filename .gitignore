@@ -85,6 +85,9 @@ scripts/regen_wsl_keys.mjs
 !skills/
 !skills/**/
 !skills/**/*.md
+!THIRD_PARTY_NOTICES.md
+native/wecom-bridge/target/
+native/bin/*.exe
 .DS_Store
 Thumbs.db
 
