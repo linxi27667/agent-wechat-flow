@@ -48,18 +48,20 @@ export interface WebhookConfig {
   webhooks: Record<string, { url: string; updatedAt: string }>
 }
 
+export interface SendLedgerEntry {
+  ts: number
+  dedupeKey: string
+  channel: 'desktop' | 'webhook'
+  source: 'wechat' | 'wecom'
+  displayName: string
+  itemCount: number
+  delivery: SendDeliveryState
+  retry: SendRetrySafety
+}
+
 interface SendLedgerFile {
   version: 1
-  entries: Array<{
-    ts: number
-    dedupeKey: string
-    channel: 'desktop' | 'webhook'
-    source: 'wechat' | 'wecom'
-    displayName: string
-    itemCount: number
-    delivery: SendDeliveryState
-    retry: SendRetrySafety
-  }>
+  entries: SendLedgerEntry[]
 }
 
 function defaultConfigDir(): string {
@@ -229,7 +231,7 @@ export function checkDuplicateSend(
   return { duplicate: true, lastTs: hit.ts, lastDelivery: hit.delivery }
 }
 
-export function recordSendLedger(entry: SendLedgerFile['entries'][number]): void {
+export function recordSendLedger(entry: SendLedgerEntry): void {
   try {
     const p = sendLedgerPath()
     mkdirSync(dirname(p), { recursive: true })
@@ -242,6 +244,58 @@ export function recordSendLedger(entry: SendLedgerFile['entries'][number]): void
   } catch {
     // non-fatal ledger write
   }
+}
+
+export function readSendLedger(
+  opts: { limit?: number; source?: 'wechat' | 'wecom' | 'all' } | number = {},
+): SendLedgerEntry[] {
+  const norm = typeof opts === 'number' ? { limit: opts } : opts
+  const limit = Math.max(1, Math.min(200, norm.limit ?? 20))
+  const sourceFilter = norm.source && norm.source !== 'all' ? norm.source : undefined
+  const ledger = loadSendLedger()
+  const filtered = sourceFilter
+    ? ledger.entries.filter((e) => e.source === sourceFilter)
+    : ledger.entries
+  return [...filtered].reverse().slice(0, limit)
+}
+
+export function formatSendLedger(entries: SendLedgerEntry[], format: WxFormat): string {
+  if (format === 'json') {
+    return JSON.stringify({ success: true, count: entries.length, entries }, null, 2)
+  }
+  if (format === 'jsonl') {
+    return entries.map((e) => JSON.stringify(e)).join('\n')
+  }
+  if (entries.length === 0) {
+    return format === 'md' ? '## 发送台账\n\n_暂无发送记录_' : '暂无发送台账记录'
+  }
+  const fmtTs = (ts: number) => {
+    try {
+      return new Date(ts * 1000).toISOString().replace('T', ' ').slice(0, 19)
+    } catch {
+      return String(ts)
+    }
+  }
+  if (format === 'md') {
+    const rows = [
+      `## 发送台账 (${entries.length} 条，最新在前)`,
+      '',
+      '| 时间 (UTC) | 来源 | 通道 | 目标 | 状态 | 重试建议 | 幂等键 |',
+      '| --- | --- | --- | --- | --- | --- | --- |',
+      ...entries.map(
+        (e) => `| ${fmtTs(e.ts)} | ${e.source} | ${e.channel} | ${e.displayName} (${e.itemCount}) | ${e.delivery} | ${e.retry} | \`${e.dedupeKey}\` |`,
+      ),
+    ]
+    return rows.join('\n')
+  }
+  const lines = [`=== 发送台账 (${entries.length} 条，最新在前) ===`]
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]
+    lines.push(
+      `${String(i + 1).padStart(2)}. [${fmtTs(e.ts)}] ${e.source}/${e.channel} -> ${e.displayName} (${e.itemCount}项) | delivery=${e.delivery} | retry=${e.retry} | key=${e.dedupeKey}`,
+    )
+  }
+  return lines.join('\n')
 }
 
 function isValidBridgeDir(dir: string | undefined): dir is string {
@@ -264,6 +318,7 @@ export function discoverDesktopBridge(explicitDir?: string): {
 
   const home = process.env.USERPROFILE || process.env.HOME || homedir()
   candidates.push(join(home, 'Desktop', 'AgentBrowserBridge-CrossBrowser'))
+  candidates.push(join(home, 'Desktop', 'agent-browser-bridge'))
 
   // Scan sibling directories of current repo root cleanly without hardcoding repo names
   try {
@@ -320,11 +375,78 @@ export function validateSendItems(items: SendItem[]): SendItem[] {
   })
 }
 
+function clipUtf8ToMaxBytes(text: string, maxBytes: number): { head: string; rest: string } {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+    return { head: text, rest: '' }
+  }
+  let end = 0
+  let used = 0
+  for (const ch of text) {
+    const b = Buffer.byteLength(ch, 'utf8')
+    if (used + b > maxBytes && end > 0) break
+    used += b
+    end += ch.length
+  }
+  return { head: text.slice(0, end), rest: text.slice(end) }
+}
+
+/**
+ * 将企微 Markdown 文本按 UTF-8 字节上限安全切分为多片，确保不破坏多字节中文字符。
+ */
+export function splitMarkdownForWebhook(content: string, maxBytes = 4000): string[] {
+  const limit = Math.max(256, Math.min(4096, Math.floor(maxBytes)))
+  const raw = String(content || '')
+  if (Buffer.byteLength(raw, 'utf8') <= limit) {
+    return [raw]
+  }
+
+  const reserve = 24
+  const bodyBudget = Math.max(128, limit - reserve)
+  const rawChunks: string[] = []
+  let current = ''
+
+  const pushChunk = (piece: string) => {
+    const trimmed = piece.replace(/\s+$/g, '')
+    if (trimmed) rawChunks.push(trimmed)
+  }
+
+  for (const line of raw.split(/\r?\n/)) {
+    let rem = line
+    while (Buffer.byteLength(rem, 'utf8') > bodyBudget) {
+      if (current) {
+        pushChunk(current)
+        current = ''
+      }
+      const { head, rest } = clipUtf8ToMaxBytes(rem, bodyBudget)
+      pushChunk(head)
+      rem = rest
+    }
+    const sep = current ? '\n' : ''
+    if (Buffer.byteLength(current + sep + rem, 'utf8') > bodyBudget) {
+      if (current) pushChunk(current)
+      current = rem
+    } else {
+      current += sep + rem
+    }
+  }
+  if (current) pushChunk(current)
+  if (rawChunks.length <= 1) return [rawChunks[0] ?? raw]
+
+  const total = rawChunks.length
+  return rawChunks.map((chunk, idx) => {
+    const prefix = `> (${idx + 1}/${total})\n`
+    const maxBody = Math.max(64, limit - Buffer.byteLength(prefix, 'utf8'))
+    const fitted = clipUtf8ToMaxBytes(chunk, maxBody).head
+    return `${prefix}${fitted}`
+  })
+}
+
 export async function sendViaWecomWebhook(opts: {
   webhookUrl: string
   webhookAlias?: string
   items: SendItem[]
   markdown?: boolean
+  autoChunk?: boolean
   mentionedList?: string[]
   targetLabel: string
   dedupeKey: string
@@ -363,8 +485,22 @@ export async function sendViaWecomWebhook(opts: {
     }
   }
 
-  let sentCount = 0
+  const expandedItems: SendItem[] = []
   for (const item of opts.items) {
+    if (item.type === 'text' && opts.markdown && opts.autoChunk) {
+      const txt = item.text || ''
+      if (Buffer.byteLength(txt, 'utf8') > 4000) {
+        for (const chunk of splitMarkdownForWebhook(txt, 4000)) {
+          expandedItems.push({ type: 'text', text: chunk })
+        }
+        continue
+      }
+    }
+    expandedItems.push(item)
+  }
+
+  let sentCount = 0
+  for (const item of expandedItems) {
     let body: Record<string, unknown>
     if (item.type === 'text') {
       const txt = item.text || ''
@@ -380,10 +516,10 @@ export async function sendViaWecomWebhook(opts: {
             delivery: sentCount > 0 ? 'unknown' : 'not_delivered',
             retry: sentCount > 0 ? 'unsafe' : 'safe',
             dbVerified: false,
-            itemCount: opts.items.length,
+            itemCount: expandedItems.length,
             dedupeKey: opts.dedupeKey,
             webhookAlias: opts.webhookAlias,
-            error: '企微 Webhook Markdown 单条超过 4096 UTF-8 字节上限',
+            error: '企微 Webhook Markdown 单条超过 4096 UTF-8 字节上限（可加 --auto-chunk 自动分片）',
           }
         }
         body = { msgtype: 'markdown', markdown: { content: txt } }
@@ -409,7 +545,7 @@ export async function sendViaWecomWebhook(opts: {
           delivery: sentCount > 0 ? 'unknown' : 'not_delivered',
           retry: sentCount > 0 ? 'unsafe' : 'safe',
           dbVerified: false,
-          itemCount: opts.items.length,
+          itemCount: expandedItems.length,
           dedupeKey: opts.dedupeKey,
           webhookAlias: opts.webhookAlias,
           error: `图片 ${basename(item.path)} 超过企微 Webhook 2MB 上限`,
@@ -433,7 +569,7 @@ export async function sendViaWecomWebhook(opts: {
         delivery: sentCount > 0 ? 'unknown' : 'not_delivered',
         retry: sentCount > 0 ? 'unsafe' : 'safe',
         dbVerified: false,
-        itemCount: opts.items.length,
+        itemCount: expandedItems.length,
         dedupeKey: opts.dedupeKey,
         webhookAlias: opts.webhookAlias,
         error: '企微群机器人 Webhook 仅支持 text / markdown / image（≤2MB），传普通文件请用 desktop 通道',
@@ -452,7 +588,7 @@ export async function sendViaWecomWebhook(opts: {
         delivery: r.ambiguous || sentCount > 0 ? 'unknown' : 'not_delivered',
         retry: r.ambiguous || sentCount > 0 ? 'unsafe' : 'safe',
         dbVerified: false,
-        itemCount: opts.items.length,
+        itemCount: expandedItems.length,
         dedupeKey: opts.dedupeKey,
         webhookAlias: opts.webhookAlias,
         error: `Webhook 推送失败 (${r.errcode ?? 'ERR'}): ${r.errmsg || 'unknown'}`,
@@ -471,7 +607,7 @@ export async function sendViaWecomWebhook(opts: {
     delivery: 'verified',
     retry: 'not_needed',
     dbVerified: false,
-    itemCount: opts.items.length,
+    itemCount: expandedItems.length,
     dedupeKey: opts.dedupeKey,
     webhookAlias: opts.webhookAlias,
     detail: `已通过企微 Webhook 推送 ${sentCount} 条 (${maskWebhookUrl(opts.webhookUrl)})`,
@@ -523,6 +659,10 @@ export async function sendViaDesktopBridge(opts: {
   dedupeKey: string
   bridge: { dir: string; entry: string }
   navigationMode?: 'auto' | 'keyboard_first'
+  humanGuardMs?: number
+  restoreCursor?: boolean
+  submitKey?: 'return' | 'ctrl+return'
+  allowCurrentSession?: boolean
   saveAfterShot?: string
   verifyDb?: boolean
   verifyWaitMs?: number
@@ -534,6 +674,10 @@ export async function sendViaDesktopBridge(opts: {
     sessionName: opts.displayName,
     launchIfMissing: true,
     navigationMode: opts.navigationMode || 'auto',
+    ...(opts.humanGuardMs !== undefined ? { humanGuardMs: opts.humanGuardMs } : {}),
+    ...(opts.restoreCursor !== undefined ? { restoreCursor: opts.restoreCursor } : {}),
+    ...(opts.submitKey ? { submitKey: opts.submitKey } : {}),
+    ...(opts.allowCurrentSession ? { allowCurrentSession: true } : {}),
     ...(opts.saveAfterShot ? { saveAfterShot: opts.saveAfterShot } : {}),
     items: opts.items.map((it) =>
       it.type === 'text'
@@ -621,10 +765,15 @@ export async function sendViaDesktopBridge(opts: {
     const rawDisp = parsed?.disposition?.delivery || parsed?.details?.disposition?.delivery
     const rawRetry = parsed?.disposition?.retry || parsed?.details?.disposition?.retry
     const delivery: SendDeliveryState =
-      rawDisp === 'not_delivered' || rawDisp === 'executed_unverified' || rawDisp === 'unknown'
-        ? rawDisp
-        : 'unknown'
-    const retry: SendRetrySafety = rawRetry === 'safe' || rawRetry === 'unsafe' ? rawRetry : 'unsafe'
+      rawDisp === 'not_delivered'
+        ? 'not_delivered'
+        : (rawDisp === 'executed_unverified' || rawDisp === 'delivered_unverified')
+          ? 'executed_unverified'
+          : 'unknown'
+    const retry: SendRetrySafety =
+      delivery === 'executed_unverified'
+        ? 'unsafe'
+        : (rawRetry === 'safe' || rawRetry === 'unsafe' ? rawRetry : 'unsafe')
     return {
       success: false,
       dryRun: false,
@@ -667,6 +816,15 @@ export async function sendViaDesktopBridge(opts: {
     retry = delivery === 'verified' ? 'not_needed' : 'unsafe'
   }
 
+  const bridgeTags: string[] = []
+  if (typeof parsed?.navigationMethod === 'string' && parsed.navigationMethod) {
+    bridgeTags.push(`nav=${parsed.navigationMethod}`)
+  }
+  if (typeof parsed?.ocrVerifiedTextCount === 'number') {
+    bridgeTags.push(`ocrVerified=${parsed.ocrVerifiedTextCount}`)
+  }
+  const bridgeSuffix = bridgeTags.length > 0 ? ` [${bridgeTags.join(', ')}]` : ''
+
   return {
     success: true,
     dryRun: false,
@@ -681,8 +839,185 @@ export async function sendViaDesktopBridge(opts: {
     dedupeKey: opts.dedupeKey,
     bridgeDir: opts.bridge.dir,
     ...(opts.saveAfterShot ? { afterShot: opts.saveAfterShot } : {}),
-    detail,
+    detail: `${detail}${bridgeSuffix}`,
   }
+}
+
+export interface NavigateReport {
+  success: boolean
+  dryRun: boolean
+  source: 'wechat' | 'wecom'
+  target: string
+  displayName: string
+  bridgeDir?: string
+  navigationMethod?: string
+  headerOcrMatched?: boolean
+  afterShot?: string
+  detail?: string
+  error?: string
+}
+
+/**
+ * 仅在桌面端定位并核验目标微信/企微会话窗口（navigateOnly: true，绝不粘贴或发送消息）。
+ */
+export async function navigateToChatSession(opts: {
+  source: 'wechat' | 'wecom'
+  target: string
+  displayName: string
+  execute?: boolean
+  bridgeDir?: string
+  navigationMode?: 'auto' | 'keyboard_first'
+  saveAfterShot?: string
+  allowGitRepo?: boolean
+  humanGuardMs?: number
+  restoreCursor?: boolean
+  timeoutMs?: number
+}): Promise<NavigateReport> {
+  const safeShot = opts.saveAfterShot
+    ? assertSafeOutputPath(opts.saveAfterShot, { allowGitRepo: Boolean(opts.allowGitRepo) })
+    : undefined
+  const bridge = discoverDesktopBridge(opts.bridgeDir)
+
+  if (!opts.execute) {
+    const readyNote = bridge.available
+      ? `桌面桥接就绪 (${bridge.dir})`
+      : '未检测到桌面桥接器 (请设 --bridge-dir 或安装 agent-browser-bridge)'
+    return {
+      success: true,
+      dryRun: true,
+      source: opts.source,
+      target: opts.target,
+      displayName: opts.displayName,
+      ...(bridge.dir ? { bridgeDir: bridge.dir } : {}),
+      ...(safeShot ? { afterShot: safeShot } : {}),
+      detail: `预检通过（仅预览会话定位计划，加 --execute 才在桌面切换窗口）| ${readyNote}`,
+    }
+  }
+
+  if (!bridge.available || !bridge.dir || !bridge.entry) {
+    return {
+      success: false,
+      dryRun: false,
+      source: opts.source,
+      target: opts.target,
+      displayName: opts.displayName,
+      error: '未找到桌面桥接器 (cli/agent.cjs + desktopChat.js)',
+    }
+  }
+
+  const payload = {
+    app: opts.source,
+    sessionName: opts.displayName,
+    launchIfMissing: true,
+    navigateOnly: true,
+    navigationMode: opts.navigationMode || 'auto',
+    ...(opts.humanGuardMs !== undefined ? { humanGuardMs: opts.humanGuardMs } : {}),
+    ...(opts.restoreCursor !== undefined ? { restoreCursor: opts.restoreCursor } : {}),
+    ...(safeShot ? { saveAfterShot: safeShot } : {}),
+  }
+
+  const timeoutMs = opts.timeoutMs ?? 60_000
+  const execResult = await new Promise<{ timedOut: boolean; code: number | null; stdout: string; stderr: string }>((resolveRun) => {
+    const child = spawn(
+      process.execPath,
+      [bridge.entry!, '--write', '--mode', 'exclusive', 'desktop', 'chat-send', '--stdin'],
+      { cwd: bridge.dir, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
+    )
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { child.kill() } catch {}
+      resolveRun({ timedOut: true, code: null, stdout, stderr })
+    }, timeoutMs)
+
+    child.stdout?.on('data', (chunk) => { stdout += String(chunk) })
+    child.stderr?.on('data', (chunk) => { stderr += String(chunk) })
+    child.on('error', (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolveRun({ timedOut: false, code: 1, stdout, stderr: `${stderr}\n${String(err?.message || err)}`.trim() })
+    })
+    child.on('close', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolveRun({ timedOut: false, code, stdout, stderr })
+    })
+    child.stdin?.end(JSON.stringify(payload))
+  })
+
+  if (execResult.timedOut) {
+    return {
+      success: false,
+      dryRun: false,
+      source: opts.source,
+      target: opts.target,
+      displayName: opts.displayName,
+      bridgeDir: bridge.dir,
+      error: `打开会话超时 (${timeoutMs}ms)`,
+    }
+  }
+
+  let parsed: any = null
+  const lines = execResult.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].startsWith('{')) {
+      try {
+        parsed = JSON.parse(lines[i])
+        break
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  if (execResult.code !== 0 || parsed?.ok === false) {
+    return {
+      success: false,
+      dryRun: false,
+      source: opts.source,
+      target: opts.target,
+      displayName: opts.displayName,
+      bridgeDir: bridge.dir,
+      error: String(parsed?.message || parsed?.error || execResult.stderr || `bridge exit=${execResult.code}`).slice(0, 240),
+    }
+  }
+
+  const afterShotPath = typeof parsed?.afterShotPath === 'string' && parsed.afterShotPath ? parsed.afterShotPath : safeShot
+  return {
+    success: true,
+    dryRun: false,
+    source: opts.source,
+    target: opts.target,
+    displayName: opts.displayName,
+    bridgeDir: bridge.dir,
+    navigationMethod: typeof parsed?.navigationMethod === 'string' ? parsed.navigationMethod : undefined,
+    headerOcrMatched: typeof parsed?.headerOcrMatched === 'boolean' ? parsed.headerOcrMatched : undefined,
+    ...(afterShotPath ? { afterShot: afterShotPath } : {}),
+    detail: `已定位会话 "${opts.displayName}" (method=${parsed?.navigationMethod || 'unknown'}, headerMatched=${Boolean(parsed?.headerOcrMatched)})`,
+  }
+}
+
+export function formatNavigateReport(report: NavigateReport, format: WxFormat): string {
+  if (format === 'json' || format === 'jsonl') {
+    return JSON.stringify(report, null, format === 'json' ? 2 : undefined)
+  }
+  const tag = report.dryRun ? 'DRY-RUN' : (report.success ? 'OK' : 'FAILED')
+  const lines = [
+    `open [${tag}]: source=${report.source} target=${report.displayName}`,
+  ]
+  if (report.navigationMethod !== undefined) {
+    lines.push(`navigation=${report.navigationMethod} headerOcrMatched=${Boolean(report.headerOcrMatched)}`)
+  }
+  if (report.bridgeDir) lines.push(`bridge=${report.bridgeDir}`)
+  if (report.afterShot) lines.push(`afterShot=${report.afterShot}`)
+  if (report.detail) lines.push(`detail: ${report.detail}`)
+  if (report.error) lines.push(`error: ${report.error}`)
+  return lines.join('\n')
 }
 
 export async function executeSend(opts: {
@@ -695,6 +1030,10 @@ export async function executeSend(opts: {
   execute?: boolean
   bridgeDir?: string
   navigationMode?: 'auto' | 'keyboard_first'
+  humanGuardMs?: number
+  restoreCursor?: boolean
+  submitKey?: 'return' | 'ctrl+return'
+  allowCurrentSession?: boolean
   saveAfterShot?: string
   allowGitRepo?: boolean
   verifyDb?: boolean
@@ -702,6 +1041,7 @@ export async function executeSend(opts: {
   webhookUrl?: string
   webhookAlias?: string
   markdown?: boolean
+  autoChunk?: boolean
   mentionedList?: string[]
   customKey?: string
   allowDuplicate?: boolean
@@ -728,7 +1068,7 @@ export async function executeSend(opts: {
   if (!opts.execute) {
     const readyNote = opts.channel === 'webhook'
       ? `Webhook 就绪 (${maskWebhookUrl(opts.webhookUrl || '')})`
-      : (bridge.available ? `桌面桥接就绪 (${bridge.dir})` : '未检测到桌面桥接器 (请设 --bridge-dir 或安装 AgentBrowserBridge/GcWebAuto)')
+      : (bridge.available ? `桌面桥接就绪 (${bridge.dir})` : '未检测到桌面桥接器 (请设 --bridge-dir 或安装 agent-browser-bridge)')
     return {
       success: true,
       dryRun: true,
@@ -775,6 +1115,7 @@ export async function executeSend(opts: {
       webhookAlias: opts.webhookAlias,
       items: validItems,
       markdown: opts.markdown,
+      autoChunk: opts.autoChunk,
       mentionedList: opts.mentionedList,
       targetLabel: opts.displayName,
       dedupeKey,
@@ -808,6 +1149,10 @@ export async function executeSend(opts: {
       dedupeKey,
       bridge: { dir: bridge.dir, entry: bridge.entry },
       navigationMode: opts.navigationMode,
+      humanGuardMs: opts.humanGuardMs,
+      restoreCursor: opts.restoreCursor,
+      submitKey: opts.submitKey,
+      allowCurrentSession: opts.allowCurrentSession,
       saveAfterShot: safeShot,
       verifyDb: opts.verifyDb,
       verifyWaitMs: opts.verifyWaitMs,

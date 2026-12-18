@@ -1,0 +1,102 @@
+import { spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { resolveDocPythonCommand } from './doc.js'
+import { discoverDesktopBridge, loadWebhookAliases, readSendLedger } from './send.js'
+
+export interface PlatformCapabilities {
+  delivery: {
+    desktopBridge: { available: boolean; dir?: string }
+    webhookAliases: number
+    sendLedgerEntries: number
+  }
+  multimodal: {
+    docPython: string
+    docEngines: {
+      pymupdf: boolean
+      pypdf: boolean
+      openpyxl: boolean
+      docx: boolean
+      pptx: boolean
+    }
+    ffmpeg: boolean
+    wxDatKeyCached: boolean
+  }
+}
+
+/**
+ * 探测文档解析 Python 引擎、ffmpeg、微信 `.dat` 密钥缓存与发送通道就绪度（全只读、秒级返回）。
+ */
+export function inspectCapabilities(): PlatformCapabilities {
+  const bridge = discoverDesktopBridge()
+  const webhooks = loadWebhookAliases()
+  const ledger = readSendLedger({ limit: 200 })
+
+  const docPy = resolveDocPythonCommand()
+  const docEngines = {
+    pymupdf: false,
+    pypdf: false,
+    openpyxl: false,
+    docx: false,
+    pptx: false,
+  }
+  try {
+    const prefix = docPy === 'py' ? ['-3'] : []
+    const code = 'import importlib.util, json; mods=["fitz","pypdf","openpyxl","docx","pptx"]; print(json.dumps({m: importlib.util.find_spec(m) is not None for m in mods}))'
+    const res = spawnSync(docPy, [...prefix, '-c', code], {
+      encoding: 'utf8',
+      timeout: 4000,
+      windowsHide: true,
+    })
+    if (res.status === 0 && res.stdout) {
+      const parsed = JSON.parse(String(res.stdout).trim().split(/\r?\n/).pop() || '{}') as Record<string, boolean>
+      docEngines.pymupdf = Boolean(parsed.fitz)
+      docEngines.pypdf = Boolean(parsed.pypdf)
+      docEngines.openpyxl = Boolean(parsed.openpyxl)
+      docEngines.docx = Boolean(parsed.docx)
+      docEngines.pptx = Boolean(parsed.pptx)
+    }
+  } catch {
+    // non-fatal probe
+  }
+
+  let hasFfmpeg = false
+  try {
+    const ff = spawnSync('ffmpeg', ['-version'], {
+      encoding: 'utf8',
+      timeout: 2500,
+      windowsHide: true,
+    })
+    hasFfmpeg = ff.status === 0
+  } catch {
+    hasFfmpeg = false
+  }
+
+  const localAppData = process.env.LOCALAPPDATA || homedir()
+  const wxDatKeyCached = existsSync(join(localAppData, 'agent-wechat-flow', 'wx-cache', 'dat-key.json'))
+
+  return {
+    delivery: {
+      desktopBridge: bridge.available ? { available: true, dir: bridge.dir } : { available: false },
+      webhookAliases: Object.keys(webhooks.webhooks).length,
+      sendLedgerEntries: ledger.length,
+    },
+    multimodal: {
+      docPython: docPy,
+      docEngines,
+      ffmpeg: hasFfmpeg,
+      wxDatKeyCached,
+    },
+  }
+}
+
+export function formatCapabilitiesText(cap: PlatformCapabilities): string {
+  const b = cap.delivery.desktopBridge
+  const e = cap.multimodal.docEngines
+  const yn = (v: boolean) => (v ? 'Y' : 'N')
+  return [
+    `delivery: desktopBridge=${b.available ? `OK (${b.dir})` : 'MISSING'} | webhooks=${cap.delivery.webhookAliases} | ledger=${cap.delivery.sendLedgerEntries}`,
+    `multimodal: docPy=${cap.multimodal.docPython} [fitz=${yn(e.pymupdf)} pypdf=${yn(e.pypdf)} openpyxl=${yn(e.openpyxl)} docx=${yn(e.docx)} pptx=${yn(e.pptx)}] | ffmpeg=${yn(cap.multimodal.ffmpeg)} | wxDatKey=${yn(cap.multimodal.wxDatKeyCached)}`,
+  ].join('\n')
+}

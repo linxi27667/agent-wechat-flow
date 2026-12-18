@@ -1,6 +1,6 @@
-# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v3.2）
+# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v4.0）
 
-> 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**、**企业微信（`wecom` / `wx --source wecom`）**与**跨平台双源聚合（`im` / `--source all`）**本地只读查询及受控安全发送——无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、并发多群读取（`im read "群A,群B"`）、多模态提取（`--with-media` / `doc` / `voice`）、安全发送与回验（`send` / `webhook`，默认 `--dry-run`、10 分钟防重、薄桌面桥接 + 本地库回读四态校验）、上下文检索（`grep -C`）、多会话日报聚合（`digest`）、高密决策简报（`briefing`）、实时只读流监听（`watch`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取/定位（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
+> 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**、**企业微信（`wecom` / `wx --source wecom`）**与**跨平台双源聚合（`im` / `--source all`）**本地只读查询及受控安全发送——无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、全维能力探针（`doctor`）、并发多群读取（`im read "群A,群B"`）、多模态提取（`--with-media` / `doc` / `voice`）、安全跳转与回复闭环（`open` / `reply` / `send` / `send-log` / `webhook`，默认 `--dry-run`、10 分钟防重、Markdown 自动分片、薄桌面桥接 + 本地库回读四态校验）、简报/日报直推（`briefing/digest --push-webhook`）、上下文检索（`grep -C`）、实时只读流监听（`watch`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取/定位（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
 
 ## Windows 3 步快速上手
 
@@ -95,6 +95,21 @@ wecom send ops-bot --via webhook -m "今日通报" --markdown      # 默认 dry-
 wecom send ops-bot --via webhook -m "今日通报" --execute       # 显式发送 HTTP Webhook
 wecom send "联系人或群名" -m "收到请回复"                       # 默认 dry-run
 wx send "文件传输助手" -m "测试" --execute                     # 显式触发桌面桥接 + 本地库回读校验
+```
+
+### v4.0 闭环工作流与能力探针（`doctor` / `open` / `reply` / `send-log` / `--push-webhook`）
+
+- **全维能力探针（`im doctor`）**：新增 `delivery`（桌面桥接可用性与路径、Webhook 别名数、台账数）与 `multimodal`（Python `fitz/pypdf/openpyxl/docx/pptx`、`ffmpeg`、`.dat` 密钥缓存状态），支持 `--format json`。
+- **会话跳转与上下文回复（`open` / `reply`）**：`open <talker>` 基于 `navigateOnly: true` 切到目标窗口并做标题 OCR 校验（绝不发送）；`reply <talker>` 串联“读最近 N 条上下文 → 预览回复草稿 → `--execute` 桌面送达并回读 DB”。
+- **简报/日报直推与 Markdown 自动分片（`--push-webhook` / `--auto-chunk`）**：`briefing` / `digest` 支持 `--push-webhook <urlOrAlias>` 将 Markdown 自动按 ≤4096 UTF-8 字节安全分段（中文不断字）推送到企微群机器人；`send` 支持 `--human-guard-ms`、`--restore-cursor`、`--submit-key` 与 `--auto-chunk`。
+- **发送台账核查（`send-log`）**：只读查看最近发送四态记录（`verified` / `executed_unverified` / `unknown` / `not_delivered`），重试前先查账避免误重发。
+
+```powershell
+im doctor --format json
+im open "联系人或群名"                                          # 默认 dry-run；加 --execute 才在桌面切换会话
+wecom reply "联系人或群名" --context 6 -m "已核对"               # 默认 dry-run 展示上下文 + 草稿；加 --execute 才发送
+im briefing --since 24h --push-webhook ops-bot                  # 默认 dry-run 预检分片与脱敏地址；加 --execute 推送
+im send-log -n 20
 ```
 
 ---

@@ -1,11 +1,11 @@
 ---
 name: agent-wechat
-description: Read, search, mirror, brief, watch, extract documents/media/voices, and safely send (dry-run by default, Webhook or thin desktop bridge + DB readback) for WeChat (微信) and Enterprise WeChat (企业微信 / WXWork) via CLI-First (`wx` / `wecom` / `im` / `agent-wechat`), without requiring an MCP server. Use when the user asks to check WeChat or Enterprise WeChat messages, read multiple groups at once, extract PDF/Office/scanned-PDF attachments, inspect voice transcripts, send group bot notifications, or dispatch verified UI messages with explicit confirmation.
+description: Read, search, mirror, brief, watch, extract documents/media/voices, open/reply safely, and push chunked Markdown webhooks for WeChat (微信) and Enterprise WeChat (企业微信 / WXWork) via CLI-First (`wx` / `wecom` / `im` / `agent-wechat`), without requiring an MCP server. Use when the user asks to check WeChat or Enterprise WeChat messages, read multiple groups at once, extract PDF/Office/scanned-PDF attachments, inspect voice transcripts, push briefing/digest to group bots, open/reply to a chat safely, inspect send-log, or dispatch verified UI messages with explicit confirmation.
 ---
 
-# agent-wechat（微信 & 企业微信读写一体 CLI-First 技能 v3.2）
+# agent-wechat（微信 & 企业微信读写一体 CLI-First 技能 v4.0）
 
-通过全局零噪声命令 `wx`（个人微信，`agent-wechat` 同义）、`wecom`（企业微信 WXWork 5.x，等价 `wx --source wecom`）与 `im`（跨微信 + 企微双源聚合，等价 `wx --source all`）读取本机合法登录账号的本地聊天数据库、媒体与文档附件，**完全不依赖 MCP Server**；同时在“读”的基础上吸收桌面投递四态契约与企微群机器人 Webhook，形成**“读 → 分析 → 预检草稿 → 显式确认发送 → 本地库回读核验”**安全闭环。
+通过全局零噪声命令 `wx`（个人微信，`agent-wechat` 同义）、`wecom`（企业微信 WXWork 5.x，等价 `wx --source wecom`）与 `im`（跨微信 + 企微双源聚合，等价 `wx --source all`）读取本机合法登录账号的本地聊天数据库、媒体与文档附件，**完全不依赖 MCP Server**；同时在“读”的基础上整合桌面会话定位、上下文联动回复、自动分片群机器人汇报与本地库回读四态校验，形成**“探针自检 → 读与多模态解析 → 简报分片/回复预览 → 显式确认投递 → 本地库与台账核验”**闭环。
 
 ## 1. 环境自检与一键自愈
 
@@ -20,7 +20,8 @@ wx ready --format json      # 自动补齐 Python venv、内存扫描取钥并�
 wecom doctor --format json  # 检查 wecom-bridge.exe、WXWork 账号与 DPAPI 密钥状态
 wecom ready --format json   # DPAPI 取钥 + 4-DB WAL 增量快照同步 + 真增量 FTS5 索引
 
-# 双源一次检查
+# 双源一次检查（含多模态引擎 fitz/pypdf/openpyxl/docx/pptx、ffmpeg、.dat 密钥与桌面桥接/Webhook 能力探针）
+im doctor
 im doctor --format json
 ```
 
@@ -57,22 +58,27 @@ wx grep "关键词" --since 7d -n 20 --with-text
 wecom grep "关键词" -C 2 --since 30d --format text
 im grep "关键词" -C 2 -n 15              # 双库并行搜索并按时间合并
 
-# 6) 日报聚合 & 高密行动简报（digest --with-media 也可内联图片/文件真实路径）
+# 6) 日报聚合 & 高密行动简报（支持 --with-media 及 --push-webhook 自动分片推送，默认 dry-run）
 im digest --type group --since 24h --with-media --max-sessions 10 --max-chars 20000
 im briefing --since 24h --max-sessions 15 --max-per-chat 50 --format text
+im briefing --since 24h --push-webhook ops-bot               # 默认 dry-run 预检分片数与脱敏目标
+im digest --since 24h --push-webhook ops-bot --execute      # 显式分片推送 Markdown 日报到企微群机器人
 
 # 7) 实时只读流式监听（适合轮询监控特定群/关键词）
 wecom watch --since 10m --interval 3
 im watch --chats "群名A,群名B" --keyword "异常" --format jsonl --duration 60
 wecom watch --once
 
-# 8) 安全发送与企微群机器人 Webhook（默认 dry-run 仅预检！显式 --execute 才真实发送并回读库核验）
+# 8) 安全打开会话 / 上下文联动回复 / 安全发送 / 台账核查（默认全部 dry-run！）
 wecom webhook add ops-bot "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
 wecom webhook list                                      # 始终脱敏显示 ***xxxx
-wecom send ops-bot --via webhook -m "今日日报..." --markdown        # 默认 dry-run 预检
-wecom send ops-bot --via webhook -m "今日日报..." --execute         # 显式推送 HTTP Webhook（零抢焦点）
-wecom send "联系人或群名" -m "确认收到"                              # 默认 dry-run 检查桌面桥接就绪度
-wx send "文件传输助手" -m "测试文本" --image "C:\...\a.png" --execute # 显式调用外部桌面桥接发送并回读本地库验证 (`verified`)
+wecom open "联系人或群名"                               # 仅预检桌面会话跳转（navigateOnly，加 --execute 才切窗，绝不发消息）
+wecom reply "联系人或群名" --context 6 -m "收到，马上核对"  # 先读最近 6 条上下文 + 预检草稿（加 --execute 才发送并回验）
+wecom send ops-bot --via webhook -m "今日日报..." --markdown --auto-chunk  # 支持 >4096B Markdown 自动安全分段
+wecom send ops-bot --via webhook -m "今日日报..." --execute
+wecom send "联系人或群名" -m "确认收到" --human-guard-ms 400 --restore-cursor
+wx send "文件传输助手" -m "测试文本" --image "C:\...\a.png" --submit-key return --execute
+im send-log -n 20                                       # 查看本地发送台账与四态（决定可否安全重发）
 
 # 9) 增量本地镜像 / 统计画像 / 单独提取媒体 / 清理快照
 wx mirror --out "%LOCALAPPDATA%\agent-wechat-flow\mirror" --since 30d --format md

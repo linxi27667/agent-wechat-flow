@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-// Only decrypt databases actually queried by GcWechatAgent (skip noisy kv.db / crm.db)
+// Only decrypt databases actually queried by weflow-cli (skip noisy kv.db / crm.db)
 const TARGET_DBS: &[(&str, &str)] = &[
     ("message.db", "message"),
     ("session.db", "session"),

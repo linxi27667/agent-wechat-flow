@@ -209,14 +209,48 @@ if (Test-Path $skillSrc) {
     Write-Warn "Skill source not found at $skillSrc; skipped skill installation."
 }
 
-# 8. Next steps
+# 8. Optional capability probes (Python PDF engine & desktop chat bridge, non-blocking)
+$pyCmd = Get-Command python -ErrorAction SilentlyContinue
+if ($pyCmd) {
+    $hasFitz = (& $pyCmd.Source -c "import importlib.util; print('1' if importlib.util.find_spec('fitz') else '0')" 2>$null).Trim()
+    if ($hasFitz -eq '1') {
+        Write-Step 'Optional multimodal probe: Python fitz (PyMuPDF) ready for PDF / scanned doc rendering'
+    } else {
+        Write-Host '[setup-wecom] Info: Python fitz (PyMuPDF) not found; scanned PDF PNG rendering requires pymupdf.' -ForegroundColor Gray
+    }
+}
+
+$bridgeCandidates = @(
+    (Join-Path $env:USERPROFILE 'Desktop\AgentBrowserBridge-CrossBrowser'),
+    (Join-Path $env:USERPROFILE 'Desktop\agent-browser-bridge'),
+    (Join-Path (Split-Path -Parent $repoRoot) 'agent-browser-bridge')
+)
+$foundBridge = $null
+foreach ($bc in $bridgeCandidates) {
+    if ((Test-Path (Join-Path $bc 'cli\agent.cjs')) -and (Test-Path (Join-Path $bc 'lib\automation\scenes\desktopChat.js'))) {
+        $foundBridge = $bc
+        break
+    }
+}
+if ($foundBridge) {
+    Write-Step "Optional desktop bridge detected: $foundBridge"
+} else {
+    Write-Host '[setup-wecom] Info: No desktop chat bridge detected (optional; pass --bridge-dir or use --via webhook).' -ForegroundColor Gray
+}
+
+# 9. Next steps
 Write-Host ''
-Write-Host '=== Setup Complete ===' -ForegroundColor Green
+Write-Host '=== Setup Complete (v4.0) ===' -ForegroundColor Green
 Write-Host 'Next steps (keep WeChat / WXWork logged in on this PC):'
-Write-Host '  wecom ready   # Extract WXWork key (DPAPI), sync snapshot, build FTS index'
-Write-Host '  wecom doctor  # Read-only health check (sanitized)'
-Write-Host '  wx ready      # Setup WeChat 4.x venv, scan key, build FTS index'
-Write-Host '  wx doctor     # Read-only health check (sanitized)'
+Write-Host '  wecom ready              # Extract WXWork key (DPAPI), sync 4-DB WAL snapshot, build FTS index'
+Write-Host '  wx ready                 # Setup WeChat 4.x venv, scan key, build FTS index'
+Write-Host '  im doctor                # Unified health + multimodal + delivery capabilities probe'
+Write-Host '  im briefing --since 24h  # Cross-app decisions, @mentions, blockers & action items'
+Write-Host '  im read "ChatA,ChatB" --with-media   # Concurrent multi-group read + media paths'
+Write-Host '  im doc "<keyword>"       # Extract PDF/Office text (or --render-scanned for scanned PDFs)'
+Write-Host '  im voice "<talker>"      # Collect native transcripts + .silk/.opus audio paths'
+Write-Host '  im send "<target>" -m "hi"           # Safe --dry-run check (add --execute to deliver)'
+Write-Host '  im send-log              # Read local delivery ledger'
 if (-not $hasCargo) {
     Write-Host ''
     Write-Warn 'Reminder: Cargo was missing, so native/bin/wecom-bridge.exe was not built yet.'

@@ -11,6 +11,7 @@ import { resolvePackageRoot } from '../src/utils/packageRoot.js'
 import { getPythonCommand } from '../src/utils/python.js'
 import { createPythonProcessEnv } from '../src/utils/pythonProcessEnv.js'
 import { collectBriefing, formatBriefing, type BriefingSourceInput } from '../src/wx/briefing.js'
+import { formatCapabilitiesText, inspectCapabilities } from '../src/wx/capabilities.js'
 import { mapWithConcurrency } from '../src/wx/concurrency.js'
 import { buildContextBlocks, formatContextBlocks, type ContextBlock } from '../src/wx/context.js'
 import { attachDigestMedia, collectDigestSections, formatDigest, type DigestSection } from '../src/wx/digest.js'
@@ -18,14 +19,17 @@ import { findChatDocumentByName, formatDocResult, readChatDocument } from '../sr
 import {
   buildTruncationHint,
   classifyChatType,
+  extractMessageContent,
   formatContacts,
   formatMessages,
   formatSearchHits,
   formatSessions,
+  formatTimestamp,
   parseChatType,
   parseFormat,
   parseSinceToTimestamp,
   parseUntilToTimestamp,
+  resolveSenderLabel,
   sanitizeFileName,
   type SearchHitPayload,
   type SearchPayload,
@@ -41,11 +45,16 @@ import { assertSafeOutputPath, defaultExternalMediaDir, writeSafeOutputFile } fr
 import {
   addWebhookAlias,
   executeSend,
+  formatNavigateReport,
+  formatSendLedger,
   formatSendReport,
   loadWebhookAliases,
   maskWebhookUrl,
+  navigateToChatSession,
+  readSendLedger,
   removeWebhookAlias,
   resolveWebhookTarget,
+  splitMarkdownForWebhook,
   type SendItem,
 } from '../src/wx/send.js'
 import { computeGlobalStats, computeTalkerStats, formatGlobalStats, formatTalkerStats } from '../src/wx/stats.js'
@@ -310,25 +319,32 @@ const defaultSrc: WxSource = rawDefaultSrc === 'wecom' ? 'wecom' : (rawDefaultSr
 
 program
   .name(defaultSrc === 'wecom' ? 'wecom' : (defaultSrc === 'all' ? 'im' : 'wx'))
-  .description('AI-Native CLI-First 微信与企业微信本地只读数据引擎')
+  .description('AI-Native CLI-First 微信与企业微信本地读写一体引擎')
   .option('--source <src>', '数据源: wechat | wecom | all', defaultSrc)
-  .version('3.2.0-im')
+  .version('4.0.0-im')
 
 program
   .command('doctor')
-  .description('只读体检：检查运行时依赖、配置/密钥状态、数据库可读性与索引状态（已脱敏）')
+  .description('只读体检：检查运行时依赖、配置/密钥、多模态引擎、发送桥接与索引状态（已脱敏）')
   .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--format <fmt>', '输出格式: text | json', 'text')
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
+    const capabilities = inspectCapabilities()
     if (src === 'all') {
       const [wecomReport, wechatReport] = await Promise.all([runWecomDoctor(), runDoctor()])
       const ok = wecomReport.ok || wechatReport.ok
       if (fmt === 'json' || fmt === 'jsonl') {
-        console.log(JSON.stringify({ ok, sources: { wecom: wecomReport, wechat: wechatReport } }, null, 2))
+        console.log(JSON.stringify({ ok, sources: { wecom: wecomReport, wechat: wechatReport }, capabilities }, null, 2))
       } else {
-        console.log([renderWecomDoctorText(wecomReport), '---', renderDoctorText(wechatReport)].join('\n'))
+        console.log([
+          renderWecomDoctorText(wecomReport),
+          '---',
+          renderDoctorText(wechatReport),
+          '---',
+          formatCapabilitiesText(capabilities),
+        ].join('\n'))
       }
       if (!ok) process.exit(1)
       return
@@ -336,18 +352,18 @@ program
     if (src === 'wecom') {
       const report = await runWecomDoctor()
       if (fmt === 'json' || fmt === 'jsonl') {
-        console.log(JSON.stringify(report, null, 2))
+        console.log(JSON.stringify({ ...report, capabilities }, null, 2))
       } else {
-        console.log(renderWecomDoctorText(report))
+        console.log([renderWecomDoctorText(report), formatCapabilitiesText(capabilities)].join('\n'))
       }
       if (!report.ok) process.exit(1)
       return
     }
     const report = await runDoctor()
     if (fmt === 'json' || fmt === 'jsonl') {
-      console.log(JSON.stringify(report, null, 2))
+      console.log(JSON.stringify({ ...report, capabilities }, null, 2))
     } else {
-      console.log(renderDoctorText(report))
+      console.log([renderDoctorText(report), formatCapabilitiesText(capabilities)].join('\n'))
     }
     if (!report.ok) process.exit(1)
   })
@@ -872,7 +888,7 @@ program
 
 program
   .command('digest')
-  .description('聚合近期多个活跃会话的新消息为单份紧凑日报文本')
+  .description('聚合近期多个活跃会话的新消息为单份紧凑日报文本（支持 --push-webhook 直推企微群机器人）')
   .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--since <expr>', '起始时间，如 24h / 7d / YYYY-MM-DD', '24h')
   .option('--until <expr>', '结束时间')
@@ -886,6 +902,10 @@ program
   .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
   .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
   .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .option('--push-webhook <urlOrAlias>', '将聚合结果自动分片并通过企微群机器人 Webhook 推送')
+  .option('--webhook-env <envName>', '从环境变量读取企微 Webhook URL 并推送')
+  .option('--execute', '显式执行真实 Webhook 推送（省略则仅 --dry-run 预检分片与目标）')
+  .option('--allow-duplicate', '允许 10 分钟内重复推送相同内容')
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
@@ -948,6 +968,22 @@ program
         sinceSec,
         untilSec,
       })
+      if (opts.pushWebhook || opts.webhookEnv) {
+        const mdRendered = formatDigest(sections, 'md', {
+          maxChars: maxChars || 20000,
+          showId: Boolean(opts.showId),
+          sinceSec,
+          untilSec,
+        })
+        await pushMarkdownReportViaWebhook({
+          rendered,
+          mdRendered,
+          fmt,
+          opts,
+          fallbackLabel: 'digest-webhook',
+        })
+        return
+      }
       emitOutput(rendered, fmt, opts)
     } catch (e: any) {
       failAndExit('DIGEST_FAILED', String(e?.message || e), fmt)
@@ -1292,7 +1328,7 @@ program
 
 program
   .command('briefing')
-  .description('跨微信+企业微信自动提取近期@提及、决策拍板、阻塞异常与待办简报')
+  .description('跨微信+企业微信自动提取近期@提及、决策拍板、阻塞异常与待办简报（支持 --push-webhook 直推企微群机器人）')
   .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--since <expr>', '起始时间，如 24h / 7d / YYYY-MM-DD', '24h')
   .option('--until <expr>', '结束时间')
@@ -1304,6 +1340,10 @@ program
   .option('--format <fmt>', '输出格式: text | md | json', 'text')
   .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
   .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .option('--push-webhook <urlOrAlias>', '将高密简报自动分片并通过企微群机器人 Webhook 推送')
+  .option('--webhook-env <envName>', '从环境变量读取企微 Webhook URL 并推送')
+  .option('--execute', '显式执行真实 Webhook 推送（省略则仅 --dry-run 预检分片与目标）')
+  .option('--allow-duplicate', '允许 10 分钟内重复推送相同内容')
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
@@ -1339,7 +1379,19 @@ program
         maxSessions,
         maxPerChat,
       })
-      emitOutput(formatBriefing(report, fmt, { maxChars }), fmt, opts)
+      const rendered = formatBriefing(report, fmt, { maxChars })
+      if (opts.pushWebhook || opts.webhookEnv) {
+        const mdRendered = formatBriefing(report, 'md', { maxChars: maxChars || 16000 })
+        await pushMarkdownReportViaWebhook({
+          rendered,
+          mdRendered,
+          fmt,
+          opts,
+          fallbackLabel: 'briefing-webhook',
+        })
+        return
+      }
+      emitOutput(rendered, fmt, opts)
     } catch (e: any) {
       failAndExit('BRIEFING_FAILED', String(e?.message || e), fmt)
     }
@@ -1506,6 +1558,126 @@ function collectArg(val: string, prev: string[]): string[] {
   return prev
 }
 
+function collectSendItemsFromOpts(opts: Record<string, any>, fmt: WxFormat): SendItem[] {
+  const items: SendItem[] = []
+  for (const t of (opts.text || []) as string[]) items.push({ type: 'text', text: String(t) })
+  if (opts.stdin) {
+    const stdinTxt = readFileSync(0, 'utf8').trim()
+    if (stdinTxt) items.push({ type: 'text', text: stdinTxt })
+  }
+  for (const p of (opts.image || []) as string[]) items.push({ type: 'image', path: String(p) })
+  for (const p of (opts.file || []) as string[]) items.push({ type: 'file', path: String(p) })
+  for (const p of (opts.sticker || []) as string[]) items.push({ type: 'sticker', path: String(p) })
+  if (items.length === 0) {
+    failAndExit('INVALID_ARGUMENT', '请至少通过 -m/--text、--stdin、--image、--file 或 --sticker 提供一条发送内容', fmt)
+  }
+  return items
+}
+
+function parseDesktopDeliveryOpts(opts: Record<string, any>, fmt: WxFormat): {
+  navMode: 'auto' | 'keyboard_first'
+  submitKey?: 'return' | 'ctrl+return'
+  humanGuardMs?: number
+  restoreCursor?: boolean
+  verifyWaitMs: number
+} {
+  const navMode = String(opts.navigation || 'auto').trim().toLowerCase()
+  if (navMode !== 'auto' && navMode !== 'keyboard_first') {
+    failAndExit('INVALID_ARGUMENT', `--navigation 必须是 auto 或 keyboard_first，收到: ${navMode}`, fmt)
+  }
+  let submitKey: 'return' | 'ctrl+return' | undefined
+  if (opts.submitKey !== undefined) {
+    const rawKey = String(opts.submitKey).trim().toLowerCase()
+    if (rawKey !== 'return' && rawKey !== 'ctrl+return') {
+      failAndExit('INVALID_ARGUMENT', `--submit-key 必须是 return 或 ctrl+return，收到: ${rawKey}`, fmt)
+    }
+    submitKey = rawKey
+  }
+  const humanGuardMs = opts.humanGuardMs !== undefined
+    ? parseIntArg(opts.humanGuardMs, 'human-guard-ms', 0, 10_000, fmt)
+    : undefined
+  const verifyWaitMs = opts.verifyWaitMs !== undefined
+    ? parseIntArg(opts.verifyWaitMs, 'verify-wait-ms', 0, 10_000, fmt)
+    : 1200
+  return {
+    navMode: navMode as 'auto' | 'keyboard_first',
+    submitKey,
+    humanGuardMs,
+    restoreCursor: opts.restoreCursor ? true : undefined,
+    verifyWaitMs,
+  }
+}
+
+async function pushMarkdownReportViaWebhook(params: {
+  rendered: string
+  mdRendered: string
+  fmt: WxFormat
+  opts: Record<string, any>
+  fallbackLabel: string
+}): Promise<void> {
+  const { rendered, mdRendered, fmt, opts, fallbackLabel } = params
+  let wh
+  try {
+    wh = resolveWebhookTarget(opts.pushWebhook, opts.webhookEnv)
+  } catch (e: any) {
+    failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+  }
+  if (!wh) {
+    failAndExit('INVALID_ARGUMENT', '请提供 --push-webhook <urlOrAlias> 或 --webhook-env <VAR>', fmt)
+  }
+
+  if (opts.out) {
+    try {
+      writeSafeOutputFile(String(opts.out), rendered + (rendered.endsWith('\n') ? '' : '\n'), {
+        allowGitRepo: Boolean(opts.allowGitRepo),
+      })
+    } catch (e: any) {
+      failAndExit('UNSAFE_OUTPUT_PATH', String(e?.message || e), fmt)
+    }
+  }
+
+  const chunks = splitMarkdownForWebhook(mdRendered, 3900)
+  const targetLabel = wh.alias || fallbackLabel
+  const sendReport = await executeSend({
+    channel: 'webhook',
+    source: 'wecom',
+    target: targetLabel,
+    displayName: targetLabel,
+    items: [{ type: 'text', text: mdRendered }],
+    markdown: true,
+    autoChunk: true,
+    execute: Boolean(opts.execute),
+    webhookUrl: wh.url,
+    webhookAlias: wh.alias,
+    allowDuplicate: Boolean(opts.allowDuplicate),
+  })
+
+  if (fmt === 'json') {
+    let parsedContent: unknown = rendered
+    try {
+      parsedContent = JSON.parse(rendered)
+    } catch {
+      // keep raw string if non-json
+    }
+    console.log(JSON.stringify({
+      success: sendReport.success,
+      chunks: chunks.length,
+      push: sendReport,
+      content: parsedContent,
+    }, null, 2))
+  } else if (fmt === 'jsonl') {
+    console.log(JSON.stringify({
+      success: sendReport.success,
+      chunks: chunks.length,
+      push: sendReport,
+    }))
+  } else {
+    console.log(`${rendered}\n\n--- Webhook 推送 (${chunks.length} 片) ---\n${formatSendReport(sendReport, 'text')}`)
+  }
+
+  if (!sendReport.success) process.exit(1)
+}
+
 program
   .command('send <target>')
   .description('安全发送消息（默认 --dry-run 仅预检草稿，显式加 --execute 才通过企微 Webhook 或桌面桥接发送并回验落库）')
@@ -1514,6 +1686,7 @@ program
   .option('-m, --text <msg>', '发送文本正文（可多次指定）', collectArg, [] as string[])
   .option('--stdin', '从标准输入读取一条文本正文')
   .option('--markdown', '仅 Webhook：按 Markdown 卡片格式发送')
+  .option('--auto-chunk', '仅 Webhook Markdown：超 4096 字节时自动安全分段推送')
   .option('--image <path>', '发送图片路径（可多次指定）', collectArg, [] as string[])
   .option('--file <path>', '发送文件路径（可多次指定，仅 desktop 通道）', collectArg, [] as string[])
   .option('--sticker <path>', '发送表情包路径（可多次指定，仅 desktop 通道）', collectArg, [] as string[])
@@ -1524,6 +1697,9 @@ program
   .option('--execute', '显式执行真实发送（省略则仅预检 --dry-run）')
   .option('--bridge-dir <dir>', '显式指定桌面发送桥接器目录（含 cli/agent.cjs）')
   .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
+  .option('--submit-key <key>', '桌面通道提交快捷键: return | ctrl+return')
+  .option('--human-guard-ms <ms>', '桌面通道操作前键鼠让行保护毫秒数 (0-10000)')
+  .option('--restore-cursor', '桌面通道点击后自动归位鼠标指针')
   .option('--save-shot <png>', '桌面发送后截图保存到外部安全路径')
   .option('--no-verify-db', '跳过发送后本地聊天数据库回读校验')
   .option('--verify-wait-ms <ms>', '发送后等待本地落盘再回读的毫秒数', '1200')
@@ -1538,24 +1714,8 @@ program
     if (!['auto', 'desktop', 'webhook'].includes(via)) {
       failAndExit('INVALID_ARGUMENT', `--via 必须是 auto / desktop / webhook，收到: ${via}`, fmt)
     }
-    const navMode = String(opts.navigation || 'auto').trim().toLowerCase()
-    if (navMode !== 'auto' && navMode !== 'keyboard_first') {
-      failAndExit('INVALID_ARGUMENT', `--navigation 必须是 auto 或 keyboard_first，收到: ${navMode}`, fmt)
-    }
-    const verifyWaitMs = parseIntArg(opts.verifyWaitMs, 'verify-wait-ms', 0, 10_000, fmt)
-
-    const items: SendItem[] = []
-    for (const t of opts.text as string[]) items.push({ type: 'text', text: String(t) })
-    if (opts.stdin) {
-      const stdinTxt = readFileSync(0, 'utf8').trim()
-      if (stdinTxt) items.push({ type: 'text', text: stdinTxt })
-    }
-    for (const p of opts.image as string[]) items.push({ type: 'image', path: String(p) })
-    for (const p of opts.file as string[]) items.push({ type: 'file', path: String(p) })
-    for (const p of opts.sticker as string[]) items.push({ type: 'sticker', path: String(p) })
-    if (items.length === 0) {
-      failAndExit('INVALID_ARGUMENT', '请至少通过 -m/--text、--stdin、--image、--file 或 --sticker 提供一条发送内容', fmt)
-    }
+    const items = collectSendItemsFromOpts(opts, fmt)
+    const desktopOpts = parseDesktopDeliveryOpts(opts, fmt)
 
     const useWebhook = via === 'webhook' || (via === 'auto' && Boolean(opts.webhook || opts.webhookEnv))
     if (useWebhook) {
@@ -1584,6 +1744,7 @@ program
         webhookUrl: wh.url,
         webhookAlias: wh.alias,
         markdown: Boolean(opts.markdown),
+        autoChunk: Boolean(opts.autoChunk),
         mentionedList: mentionedList.length > 0 ? mentionedList : undefined,
         customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
         allowDuplicate: Boolean(opts.allowDuplicate),
@@ -1604,16 +1765,178 @@ program
       items,
       execute: Boolean(opts.execute),
       bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
-      navigationMode: navMode as 'auto' | 'keyboard_first',
+      navigationMode: desktopOpts.navMode,
+      humanGuardMs: desktopOpts.humanGuardMs,
+      restoreCursor: desktopOpts.restoreCursor,
+      submitKey: desktopOpts.submitKey,
       saveAfterShot: opts.saveShot ? String(opts.saveShot) : undefined,
       allowGitRepo: Boolean(opts.allowGitRepo),
       verifyDb: opts.verifyDb !== false,
-      verifyWaitMs,
+      verifyWaitMs: desktopOpts.verifyWaitMs,
       customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
       allowDuplicate: Boolean(opts.allowDuplicate),
     })
     console.log(formatSendReport(report, fmt))
     if (!report.success) process.exit(1)
+  })
+
+program
+  .command('open <talker>')
+  .description('仅在桌面端定位并核验目标微信/企微聊天窗口（navigateOnly，绝不发送消息；默认 --dry-run）')
+  .option('--source <src>', '数据源: wechat | wecom | all')
+  .option('--execute', '显式在桌面切到目标聊天窗口（省略则仅预检）')
+  .option('--bridge-dir <dir>', '显式指定桌面桥接器目录（含 cli/agent.cjs）')
+  .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
+  .option('--human-guard-ms <ms>', '桌面操作前键鼠让行保护毫秒数 (0-10000)')
+  .option('--restore-cursor', '点击后自动归位鼠标指针')
+  .option('--save-shot <png>', '定位后截图保存到外部安全路径')
+  .option('--allow-git-repo', '显式允许 --save-shot 写入 Git 仓库')
+  .option('--format <fmt>', '输出格式: text | json', 'text')
+  .action(async (talkerInput: string, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const src = resolveSource(opts.source, fmt)
+    const desktopOpts = parseDesktopDeliveryOpts(opts, fmt)
+    await ensureConfigured(src, fmt)
+    const { source: resolvedSrc, resolved } = await resolveTalkerForSource(talkerInput, src, fmt)
+    const report = await navigateToChatSession({
+      source: resolvedSrc,
+      target: resolved.talker,
+      displayName: resolved.displayName,
+      execute: Boolean(opts.execute),
+      bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
+      navigationMode: desktopOpts.navMode,
+      humanGuardMs: desktopOpts.humanGuardMs,
+      restoreCursor: desktopOpts.restoreCursor,
+      saveAfterShot: opts.saveShot ? String(opts.saveShot) : undefined,
+      allowGitRepo: Boolean(opts.allowGitRepo),
+    })
+    console.log(formatNavigateReport(report, fmt))
+    if (!report.success) process.exit(1)
+  })
+
+program
+  .command('reply <talker>')
+  .description('读近期上下文 → 预检草稿 → 显式发送并回验闭环（默认 --dry-run，加 --execute 才真正发送）')
+  .option('--source <src>', '数据源: wechat | wecom | all')
+  .option('-C, --context <number>', '展示最近上下文消息条数 (1-50)', '6')
+  .option('--since <expr>', '限定上下文起点，如 24h / 7d / YYYY-MM-DD')
+  .option('-m, --text <msg>', '回复文本正文（可多次指定）', collectArg, [] as string[])
+  .option('--stdin', '从标准输入读取一条回复文本')
+  .option('--image <path>', '发送图片路径（可多次指定）', collectArg, [] as string[])
+  .option('--file <path>', '发送文件路径（可多次指定）', collectArg, [] as string[])
+  .option('--sticker <path>', '发送表情包路径（可多次指定）', collectArg, [] as string[])
+  .option('--execute', '显式执行真实发送并回读数据库（省略则仅 --dry-run 预览）')
+  .option('--bridge-dir <dir>', '显式指定桌面发送桥接器目录（含 cli/agent.cjs）')
+  .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
+  .option('--submit-key <key>', '桌面通道提交快捷键: return | ctrl+return')
+  .option('--human-guard-ms <ms>', '桌面通道操作前键鼠让行保护毫秒数 (0-10000)')
+  .option('--restore-cursor', '桌面通道点击后自动归位鼠标指针')
+  .option('--save-shot <png>', '桌面发送后截图保存到外部安全路径')
+  .option('--no-verify-db', '跳过发送后本地聊天数据库回读校验')
+  .option('--verify-wait-ms <ms>', '发送后等待本地落盘再回读的毫秒数', '1200')
+  .option('--idempotency-key <key>', '自定义幂等防重键（10 分钟冷却）')
+  .option('--allow-duplicate', '允许 10 分钟内重复发送相同内容')
+  .option('--allow-git-repo', '显式允许 --save-shot 写入 Git 仓库')
+  .option('--format <fmt>', '输出格式: text | json', 'text')
+  .action(async (talkerInput: string, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const src = resolveSource(opts.source, fmt)
+    const contextCount = parseIntArg(opts.context, 'context', 1, 50, fmt)
+    const items = collectSendItemsFromOpts(opts, fmt)
+    const desktopOpts = parseDesktopDeliveryOpts(opts, fmt)
+
+    let sinceSec: number | undefined
+    if (opts.since) {
+      try {
+        sinceSec = parseSinceToTimestamp(String(opts.since))
+      } catch (e: any) {
+        failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
+      }
+    }
+
+    await ensureConfigured(src, fmt)
+    const { source: resolvedSrc, provider, resolved } = await resolveTalkerForSource(talkerInput, src, fmt)
+
+    let rawMessages: Message[] = []
+    if (sinceSec !== undefined) {
+      rawMessages = await provider.getMessagesInRange(resolved.talker, contextCount, sinceSec, undefined)
+    } else {
+      const detailed = await provider.getMessagesDetailed(resolved.talker, contextCount, 0)
+      if (detailed.failure) {
+        failAndExit('READ_FAILED', `${detailed.failure.message}${detailed.failure.detail ? ` (${detailed.failure.detail})` : ''}`, fmt)
+      }
+      rawMessages = detailed.messages
+    }
+    const orderedContext = [...rawMessages]
+      .sort((a, b) => (a.createTime - b.createTime) || (a.localId - b.localId))
+      .slice(-contextCount)
+
+    const report = await executeSend({
+      channel: 'desktop',
+      source: resolvedSrc,
+      target: resolved.talker,
+      displayName: resolved.displayName,
+      provider,
+      items,
+      execute: Boolean(opts.execute),
+      bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
+      navigationMode: desktopOpts.navMode,
+      humanGuardMs: desktopOpts.humanGuardMs,
+      restoreCursor: desktopOpts.restoreCursor,
+      submitKey: desktopOpts.submitKey,
+      saveAfterShot: opts.saveShot ? String(opts.saveShot) : undefined,
+      allowGitRepo: Boolean(opts.allowGitRepo),
+      verifyDb: opts.verifyDb !== false,
+      verifyWaitMs: desktopOpts.verifyWaitMs,
+      customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
+      allowDuplicate: Boolean(opts.allowDuplicate),
+    })
+
+    if (fmt === 'json' || fmt === 'jsonl') {
+      const preview = orderedContext.map((m) => ({
+        time: formatTimestamp(m.createTime),
+        sender: resolveSenderLabel(m, resolved.displayName),
+        isSend: Boolean(m.isSend),
+        content: extractMessageContent(m),
+      }))
+      console.log(JSON.stringify({
+        success: report.success,
+        context: {
+          talker: resolved.displayName,
+          source: resolvedSrc,
+          messagesCount: orderedContext.length,
+          preview,
+        },
+        send: report,
+      }, null, fmt === 'json' ? 2 : undefined))
+    } else {
+      const ctxBody = orderedContext.length > 0
+        ? formatMessages(resolved.displayName, orderedContext, 'text', { order: 'asc', maxChars: 4000 })
+        : '（该范围暂无历史消息）'
+      console.log([
+        `=== 近期上下文 (${resolved.displayName}, 最近 ${orderedContext.length} 条) ===`,
+        ctxBody,
+        '--- 回复投递 ---',
+        formatSendReport(report, 'text'),
+      ].join('\n'))
+    }
+    if (!report.success) process.exit(1)
+  })
+
+program
+  .command('send-log')
+  .description('只读查询近期发送台账与投递四态（verified / executed_unverified / unknown / not_delivered）')
+  .option('--source <src>', '过滤数据源: wechat | wecom | all')
+  .option('-n, --limit <number>', '最多展示记录条数 (1-200)', '20')
+  .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action((opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const src = resolveSource(opts.source, fmt)
+    const limit = parseIntArg(opts.limit, 'limit', 1, 200, fmt)
+    const entries = readSendLedger({ limit, source: src })
+    emitOutput(formatSendLedger(entries, fmt), fmt, opts)
   })
 
 program
