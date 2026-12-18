@@ -442,3 +442,44 @@ test('group assistant routing requires explicit metadata and all access controls
   assert.deepEqual(evaluateAssistantAccess({ ...group, senderId: 'person-b' }, policy), { allowed: false, reason: 'group-sender-not-whitelisted' })
   assert.deepEqual(evaluateAssistantAccess({ ...group, conversationId: 'other-group' }, policy), { allowed: false, reason: 'group-not-whitelisted' })
 })
+
+test('tracked repository files contain no leaked company names or personal usernames', () => {
+  const listed = spawnSync('git', ['-c', 'core.quotePath=false', 'ls-files', '-z'], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  assert.equal(listed.status, 0, `git ls-files failed: ${listed.stderr || listed.stdout}`)
+  const files = listed.stdout.split('\0').filter(Boolean)
+  assert.ok(files.length > 50, `expected > 50 tracked files, got ${files.length}`)
+
+  // Construct forbidden patterns dynamically via concatenation so this guard never matches itself
+  const forbidden = [
+    'gao' + 'chang',
+    '高' + '昌',
+    'juncheng' + '.liu',
+    '308' + '17',
+    'Gc_' + 'Iot',
+    'GcCar' + 'Lifts',
+  ]
+  const binaryExts = new Set(['.png', '.jpg', '.jpeg', '.gif', '.ico', '.dll', '.exe', '.db', '.zip', '.tgz', '.woff2'])
+  const hits: string[] = []
+
+  for (const rel of files) {
+    const dot = rel.lastIndexOf('.')
+    if (dot >= 0 && binaryExts.has(rel.slice(dot).toLowerCase())) continue
+    let text: string
+    try {
+      text = readFileSync(join(process.cwd(), rel), 'utf8')
+    } catch {
+      continue
+    }
+    const lower = text.toLowerCase()
+    for (const pat of forbidden) {
+      if (lower.includes(pat.toLowerCase())) {
+        hits.push(`${rel} matched ${pat}`)
+      }
+    }
+  }
+  assert.deepEqual(hits, [], `leaked company or personal strings found:\n${hits.join('\n')}`)
+})

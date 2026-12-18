@@ -10,7 +10,11 @@ jobs:
   # Node 与 Python 分开跑：以前合成一个 job，Node 侧一挂 Python 测试就完全
   # 不执行，Python 那边坏了几周也看不出来。
   node:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -34,19 +38,22 @@ jobs:
       # `unknown option`）。这条要 cli.cjs + dist/，所以放在 build 之后；先跑判据自己的正对照，
       # 再扫真实的 README —— 判据失灵时必须报红，而不是安静地"全绿"。
       - name: README 命令面与 CLI 一致
+        if: runner.os == 'Linux'
         run: |
           python scripts/check_readme_commands.py --self-test
           python scripts/check_readme_commands.py
       - name: npm test
+        shell: bash
         # 失败时把挂了哪几条**发成 annotation**：日志本体存在 blob 存储上，本机那条路径
         # 时通时断（2026-10-11 实测：`gh run view --log-failed` 连试 12 次全超时，
         # 而 `gh run view --json` 一直能通）—— 结果就是"CI 红了 60 次、看不到红在哪"。
         # annotation 走的是 API，本机能读（`gh run view` 会把它们打出来）。
         run: |
           set -o pipefail
-          npm test 2>&1 | tee /tmp/weflow-test.log || {
+          LOG_FILE="${RUNNER_TEMP:-/tmp}/weflow-test.log"
+          npm test 2>&1 | tee "$LOG_FILE" || {
             echo "::error::npm test 失败——下面把失败的用例名发成 annotation（完整输出仍在本步日志里）"
-            grep -E '^not ok [0-9]+ - |^# fail |^ℹ fail ' /tmp/weflow-test.log | head -40 | while IFS= read -r line; do
+            grep -E '^not ok [0-9]+ - |^# fail |^ℹ fail |^✖ ' "$LOG_FILE" | head -40 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit 1
@@ -55,7 +62,7 @@ jobs:
           # 用 warning（不失败）——依赖装不上时静默跳过是**有意**的选择，但覆盖率的缺口不能被藏起来。
           # 末尾的 `|| true` 不是装饰：这是脚本最后一条命令，而 `grep` 无命中退出 1，配合上面的
           # `set -o pipefail` 会让"一个跳过都没有"这个**最常见**的情况把整步弄红。
-          grep -E '^ℹ skipped [1-9]|^# skip ' /tmp/weflow-test.log | head -20 | while IFS= read -r line; do
+          grep -E '^ℹ skipped [1-9]|^# skip ' "$LOG_FILE" | head -20 | while IFS= read -r line; do
             echo "::warning::有测试没跑：$line"
           done || true
 

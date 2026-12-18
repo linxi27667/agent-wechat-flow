@@ -22,7 +22,7 @@
 | 归档朋友圈、取图片/视频 | [SNS_GUIDE](./SNS_GUIDE.md) |
 | 用 AI 助手（记忆/面板/场景/技能） | [AGENT](./AGENT.md) |
 | 接进 Claude Code 等 MCP 客户端 | [MCP](./MCP.md) |
-| 了解数据缓存与清理 | [CACHE](./CACHE.md) |
+| 了解数据缓存与清理 | [PROJECT_LAYOUT](./PROJECT_LAYOUT.md) · [OPERATIONS](../OPERATIONS.md) |
 | 了解导出数据的字段契约 | [DATA_CONTRACT](./DATA_CONTRACT.md) · [SYNC_CONTRACT](./SYNC_CONTRACT.md) |
 
 ## 🔧 我想深入 / 贡献
