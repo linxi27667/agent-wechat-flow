@@ -101,7 +101,7 @@ export function formatCapabilitiesText(cap: PlatformCapabilities): string {
   const b = cap.delivery.desktopBridge
   const e = cap.multimodal.docEngines
   const yn = (v: boolean) => (v ? 'Y' : 'N')
-  const extNote = b.available && !b.agentDesktopReady ? ' | externalBridge=MISSING_AGENT_DESKTOP' : ''
+  const extNote = !eng.available && b.available && !b.agentDesktopReady ? ' | externalBridge=MISSING_AGENT_DESKTOP' : ''
   return [
     `delivery: desktopEngine=${eng.mode}(${eng.available ? 'OK' : 'MISSING'})${extNote} | webhooks=${cap.delivery.webhookAliases} | ledger=${cap.delivery.sendLedgerEntries}`,
     `multimodal: docPy=${cap.multimodal.docPython} [fitz=${yn(e.pymupdf)} pypdf=${yn(e.pypdf)} openpyxl=${yn(e.openpyxl)} docx=${yn(e.docx)} pptx=${yn(e.pptx)}] | ffmpeg=${yn(cap.multimodal.ffmpeg)} | wxDatKey=${yn(cap.multimodal.wxDatKeyCached)}`,

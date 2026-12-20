@@ -142,8 +142,25 @@ function getActiveSources(source: WxSource): SingleSource[] {
 
 async function ensureConfigured(source: WxSource, fmt: WxFormat): Promise<void> {
   if (source === 'wecom') return
-  if (source === 'wechat' && !configService.isConfigured()) {
+  if (source !== 'wechat') return
+  if (configService.hasMachineKeyMismatch()) {
+    failAndExit(
+      'MACHINE_KEY_MISMATCH',
+      '检测到本地配置文件来自其他电脑或用户名变更，加密密钥无法在本机解开，请运行: wx ready --rescan',
+      fmt,
+    )
+  }
+  if (!configService.isConfigured()) {
     failAndExit('NOT_INITIALIZED', '尚未完成初始化，请先运行: wx ready', fmt)
+  }
+  const dbPath = String(configService.get('dbPath') || '')
+  const ntDbPath = String(configService.get('ntDbPath') || '')
+  if (dbPath && ntDbPath && !existsSync(dbPath) && !existsSync(ntDbPath)) {
+    failAndExit(
+      'STALE_CONFIG_PATHS',
+      '配置的微信数据路径在本机不存在（可能已更换电脑或移动数据目录），请运行: wx ready --rescan',
+      fmt,
+    )
   }
 }
 
@@ -267,13 +284,24 @@ function emitOutput(
 }
 
 function renderDoctorText(d: DoctorReport): string {
-  return [
+  const clientStatus = d.client.viewFiltered
+    ? 'unknown(filtered)'
+    : String(d.client.running)
+  const lines = [
     `status: ${d.ok ? 'OK' : 'NOT_READY'}`,
     `runtime: Node ${d.nodeVersion} (${d.platform}) | Python ${d.python.managedVenv ? 'managed-venv' : 'system'} | missing_deps=${d.python.missing.length ? d.python.missing.join(',') : 'none'}`,
+    `client: running=${clientStatus} version=${d.client.version || '-'} dataRoot=${Boolean(d.client.detectedDataRoot)} accounts=${d.client.detectedAccounts}`,
     `config: configured=${d.config.configured} version=${d.config.dataVersion || '-'} dbPath=${d.config.hasDbPath} ntDb=${d.config.hasNtDbPath} contactDb=${d.config.hasContactDbPath} dbKeyMap=${d.config.hasDbKeyMap} contactKey=${d.config.hasContactKey}`,
     `database: readable=${d.database.readable}${d.database.error ? ` error="${d.database.error}"` : ''}`,
     `search_index: built=${d.searchIndex.built} rows=${d.searchIndex.rows ?? 0} stale=${Boolean(d.searchIndex.stale)}${d.searchIndex.builtAt ? ` builtAt=${d.searchIndex.builtAt}` : ''}`,
-  ].join('\n')
+  ]
+  if (!d.ok && d.diagnosis) {
+    lines.push(`diagnosis: [${d.diagnosis.code}] ${d.diagnosis.summary}`)
+    if (d.diagnosis.nextSteps.length > 0) {
+      lines.push(`next_step: ${d.diagnosis.nextSteps.join(' && ')}`)
+    }
+  }
+  return lines.join('\n')
 }
 
 function renderReadyText(r: ReadyReport): string {
@@ -285,6 +313,9 @@ function renderReadyText(r: ReadyReport): string {
   ]
   if (!r.ok && r.doctor.database.error) {
     lines.push(`  hint: ${r.doctor.database.error}`)
+  }
+  if (!r.ok && r.doctor.diagnosis?.nextSteps.length) {
+    lines.push(`  next_step: ${r.doctor.diagnosis.nextSteps.join(' && ')}`)
   }
   return lines.join('\n')
 }

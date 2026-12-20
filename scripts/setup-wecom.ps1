@@ -209,10 +209,43 @@ if (Test-Path $skillSrc) {
     Write-Warn "Skill source not found at $skillSrc; skipped skill installation."
 }
 
-# 8. Optional capability probes (Python PDF engine & desktop chat bridge, non-blocking)
-$pyCmd = Get-Command python -ErrorAction SilentlyContinue
-if ($pyCmd) {
-    $hasFitz = (& $pyCmd.Source -c "import importlib.util; print('1' if importlib.util.find_spec('fitz') else '0')" 2>$null).Trim()
+# 8. Check Python 3.10+ (filters out Microsoft Store 9009 stub) & optional multimodal probes
+$pyExe = $null
+$pyIsLauncher = $false
+foreach ($candidate in @('python', 'python3', 'py')) {
+    $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+    if (-not $cmd) { continue }
+    try {
+        if ($candidate -eq 'py') {
+            $verOut = (& $cmd.Source -3 --version 2>&1 | Out-String).Trim()
+        } else {
+            $verOut = (& $cmd.Source --version 2>&1 | Out-String).Trim()
+        }
+        if ($LASTEXITCODE -eq 0 -and $verOut -match 'Python\s+(\d+)\.(\d+)') {
+            $pyMajor = [int]$matches[1]
+            $pyMinor = [int]$matches[2]
+            if ($pyMajor -gt 3 -or ($pyMajor -eq 3 -and $pyMinor -ge 10)) {
+                $pyExe = $cmd.Source
+                $pyIsLauncher = ($candidate -eq 'py')
+                Write-Step "Python detected: $verOut ($pyExe)"
+                break
+            }
+            Write-Warn "Found $verOut at $($cmd.Source), but Python 3.10+ is required for wx."
+        }
+    } catch {
+        continue
+    }
+}
+
+if (-not $pyExe) {
+    Write-Warn 'Python 3.10+ not found (Microsoft Store stub does not count). Install Python before running wx ready:'
+    Write-Host '  winget install Python.Python.3.12' -ForegroundColor Gray
+} else {
+    if ($pyIsLauncher) {
+        $hasFitz = (& $pyExe -3 -c "import importlib.util; print('1' if importlib.util.find_spec('fitz') else '0')" 2>$null | Out-String).Trim()
+    } else {
+        $hasFitz = (& $pyExe -c "import importlib.util; print('1' if importlib.util.find_spec('fitz') else '0')" 2>$null | Out-String).Trim()
+    }
     if ($hasFitz -eq '1') {
         Write-Step 'Optional multimodal probe: Python fitz (PyMuPDF) ready for PDF / scanned doc rendering'
     } else {
@@ -232,8 +265,16 @@ if ($foundCsc) {
 }
 
 # 9. Next steps
+$wxConfigFile = Join-Path $env:USERPROFILE '.weflow-cli\config.json'
+$wxVenvPython = Join-Path $env:USERPROFILE '.weflow-cli\venv\Scripts\python.exe'
 Write-Host ''
 Write-Host '=== Setup Complete (v4.1) ===' -ForegroundColor Green
+if (-not (Test-Path $wxVenvPython)) {
+    Write-Host 'Note: Managed Python venv is not created yet; run "wx ready" to create it automatically.' -ForegroundColor Yellow
+}
+if (-not (Test-Path $wxConfigFile)) {
+    Write-Host 'Note: Local WeChat DB is not initialized yet; keep WeChat logged in and run "wx ready".' -ForegroundColor Yellow
+}
 Write-Host 'Next steps (keep WeChat / WXWork logged in on this PC):'
 Write-Host '  wecom ready              # Extract WXWork key (DPAPI), sync 4-DB WAL snapshot, build FTS index'
 Write-Host '  wx ready                 # Setup WeChat 4.x venv, scan key, build FTS index'

@@ -20,9 +20,10 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-wecom.ps1
 3. **保持微信 / 企业微信客户端已登录，执行自检与取钥**：
 
 ```powershell
-wx ready       # 个人微信环境自愈 + 取钥 + 建全文索引
+wx ready       # 个人微信环境自愈（自动创建 venv、重试自动回退清华 PyPI 镜像）+ 取钥 + 建全文索引
+wx ready --rescan  # 换机迁移、用户名变更或微信目录移动后强制重扫并修复失效路径/密钥
 wecom ready    # 企业微信 DPAPI 取钥 + 4-DB WAL 增量同步 + 真增量 FTS 索引
-im doctor      # 一次检查双源健康状态（脱敏）
+im doctor      # 一次检查双源健康状态与可操作诊断（脱敏）
 ```
 
 ### v3.0 极速引擎架构（4 项核心提速）

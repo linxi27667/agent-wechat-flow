@@ -63,17 +63,29 @@ export function ntPathsFromScan(
   existing: { wxid?: string; ntDbPath?: string; contactDbPath?: string; dbPath?: string },
   exists: (p: string) => boolean,
   joinPath: (...parts: string[]) => string,
+  opts?: { replaceStale?: boolean },
 ): ScanPathFill {
+  const replaceStale = Boolean(opts?.replaceStale)
   const fill: ScanPathFill = {}
   const storage = String(r.dbStorage || '')
-  if (!existing.dbPath) {
+  const existingDbPath = String(existing.dbPath || '')
+  const existingNtDbPath = String(existing.ntDbPath || '')
+  const existingContactDbPath = String(existing.contactDbPath || '')
+  const dbPathStale = Boolean(replaceStale && existingDbPath && !exists(existingDbPath))
+  const ntDbPathStale = Boolean(replaceStale && existingNtDbPath && !exists(existingNtDbPath))
+  const contactDbPathStale = Boolean(replaceStale && existingContactDbPath && !exists(existingContactDbPath))
+
+  const needDbPath = !existingDbPath || dbPathStale
+  if (needDbPath) {
     const derivedRoot = deriveDbRootFromStorage(r.dbStorage, r.messageDb)
     if (derivedRoot) fill.dbPath = derivedRoot
   }
-  if (!existing.wxid && r.wxid) fill.wxid = String(r.wxid)
-  const wxid = existing.wxid || fill.wxid || ''
-  const dbPath = existing.dbPath || fill.dbPath || ''
-  if (!existing.ntDbPath) {
+  const canUpdateWxid = !existing.wxid || Boolean(replaceStale && (dbPathStale || ntDbPathStale) && r.wxid && r.wxid !== existing.wxid)
+  if (canUpdateWxid && r.wxid) fill.wxid = String(r.wxid)
+
+  const wxid = fill.wxid || existing.wxid || ''
+  const dbPath = fill.dbPath || (dbPathStale ? '' : existingDbPath)
+  if (!existingNtDbPath || ntDbPathStale) {
     const msgScan = String(r.messageDb || '') || (storage ? joinPath(storage, 'message', 'message_0.db') : '')
     if (msgScan && exists(msgScan)) fill.ntDbPath = msgScan
     else if (dbPath && wxid) {
@@ -81,7 +93,7 @@ export function ntPathsFromScan(
       if (exists(m)) fill.ntDbPath = m
     }
   }
-  if (!existing.contactDbPath) {
+  if (!existingContactDbPath || contactDbPathStale) {
     const cScan = storage ? joinPath(storage, 'contact', 'contact.db') : ''
     if (cScan && exists(cScan)) fill.contactDbPath = cScan
     else if (dbPath && wxid) {

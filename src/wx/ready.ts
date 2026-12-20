@@ -2,9 +2,11 @@ import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { dbPathService } from '../core/dbPathService.js'
 import { chatService } from '../services/chatService.js'
 import { configService } from '../services/configService.js'
 import { planSetup, runSetup } from '../services/setupVenv.js'
+import { detectWechatClient } from '../services/wechatClient.js'
 import { mergeKeyMap, ntPathsFromScan } from '../utils/keyMapMerge.js'
 import { resolvePackageRoot } from '../utils/packageRoot.js'
 import { clearPythonCommandCache, getPythonCommand, managedVenvPython } from '../utils/python.js'
@@ -29,19 +31,48 @@ export interface SearchIndexInfo {
   error?: string
 }
 
+export interface DoctorClientInfo {
+  running: boolean
+  viewFiltered: boolean
+  version: string | null
+  loadedDir: string | null
+  detectedDataRoot: string | null
+  detectedAccounts: number
+  dataDirMatchesConfig: boolean | null
+}
+
+export type DoctorDiagnosisCode =
+  | 'ok'
+  | 'missing_python_deps'
+  | 'machine_key_mismatch'
+  | 'stale_config_paths'
+  | 'not_initialized'
+  | 'wechat_not_running'
+  | 'db_unreadable'
+
+export interface DoctorDiagnosis {
+  code: DoctorDiagnosisCode
+  summary: string
+  nextSteps: string[]
+}
+
 export interface DoctorReport {
   ok: boolean
   nodeVersion: string
   platform: string
   python: PythonDepsCheck
+  client: DoctorClientInfo
   config: {
     configured: boolean
     dataVersion: string
     hasDbPath: boolean
+    dbPathExists: boolean
     hasNtDbPath: boolean
     hasContactDbPath: boolean
     hasDbKeyMap: boolean
     hasContactKey: boolean
+    stalePaths: boolean
+    machineKeyMismatch: boolean
   }
   database: {
     readable: boolean
@@ -49,6 +80,7 @@ export interface DoctorReport {
     error?: string
   }
   searchIndex: SearchIndexInfo
+  diagnosis: DoctorDiagnosis
 }
 
 export interface ReadyOptions {
@@ -142,23 +174,166 @@ export async function querySearchIndexStatus(): Promise<SearchIndexInfo> {
   }
 }
 
+function normalizeComparablePath(p: string): string {
+  return String(p || '').trim().replace(/[\\/]+$/, '').toLowerCase()
+}
+
+export function classifyDoctorDiagnosis(input: {
+  platform: string
+  missingPythonDeps: string[]
+  client: DoctorClientInfo
+  config: DoctorReport['config']
+  database: DoctorReport['database']
+}): DoctorDiagnosis {
+  if (input.missingPythonDeps.length > 0) {
+    return {
+      code: 'missing_python_deps',
+      summary: `缺少 Python 依赖: ${input.missingPythonDeps.join(', ')}`,
+      nextSteps: ['wx ready'],
+    }
+  }
+  if (input.config.machineKeyMismatch) {
+    const cmd = input.platform === 'win32'
+      ? 'wx ready --rescan'
+      : (input.platform === 'darwin' ? 'wx raw dbkey --scan-macos --save' : 'wx raw capture-passphrase')
+    return {
+      code: 'machine_key_mismatch',
+      summary: '检测到配置加密密钥来自其他电脑或用户名变更，无法在本机解密',
+      nextSteps: [cmd],
+    }
+  }
+  if (input.config.stalePaths) {
+    const cmd = input.platform === 'win32'
+      ? 'wx ready --rescan'
+      : (input.platform === 'darwin' ? 'wx raw dbkey --scan-macos --save' : 'wx raw capture-passphrase')
+    return {
+      code: 'stale_config_paths',
+      summary: '配置的微信数据路径在本机不存在（可能已更换电脑或移动了数据目录）',
+      nextSteps: [cmd],
+    }
+  }
+  if (!input.config.configured) {
+    if (input.platform === 'win32' && !input.client.running && !input.client.viewFiltered) {
+      return {
+        code: 'wechat_not_running',
+        summary: '尚未初始化，且未检测到正在运行的微信客户端 (Weixin.exe)',
+        nextSteps: ['启动并登录微信桌面端', 'wx ready'],
+      }
+    }
+    const cmd = input.platform === 'win32'
+      ? 'wx ready'
+      : (input.platform === 'darwin' ? 'wx raw dbkey --scan-macos --save' : 'wx raw capture-passphrase')
+    return {
+      code: 'not_initialized',
+      summary: '环境依赖已就绪，但本机微信数据库尚未初始化',
+      nextSteps: [cmd],
+    }
+  }
+  if (!input.database.readable) {
+    const cmd = input.platform === 'win32'
+      ? 'wx ready --rescan'
+      : (input.platform === 'darwin' ? 'wx raw dbkey --scan-macos --save' : 'wx raw capture-passphrase')
+    return {
+      code: 'db_unreadable',
+      summary: input.database.error || '微信数据库当前不可读',
+      nextSteps: [cmd],
+    }
+  }
+  return {
+    code: 'ok',
+    summary: '就绪',
+    nextSteps: [],
+  }
+}
+
+async function collectClientInfo(configuredDbPath: string): Promise<DoctorClientInfo> {
+  let running = false
+  let viewFiltered = false
+  let version: string | null = null
+  let loadedDir: string | null = null
+  let detectedDataRoot: string | null = null
+  let detectedAccounts = 0
+
+  try {
+    const facts = await detectWechatClient()
+    running = Boolean(facts.running)
+    viewFiltered = Boolean(facts.viewFiltered)
+    version = facts.version || null
+    loadedDir = facts.loadedDirs?.[0] || null
+    const hinted = facts.dataDirs?.[0] || ''
+    if (hinted && existsSync(hinted)) {
+      detectedDataRoot = dbPathService.resolveDataRoot(hinted) || hinted
+    }
+  } catch {
+    // non-fatal probe on restricted/headless systems
+  }
+
+  if (!detectedDataRoot) {
+    try {
+      const def = dbPathService.getDefaultPath()
+      if (def && existsSync(def)) {
+        detectedDataRoot = dbPathService.resolveDataRoot(def) || def
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (detectedDataRoot) {
+    try {
+      detectedAccounts = dbPathService.scanWxids(detectedDataRoot).length
+    } catch {
+      detectedAccounts = 0
+    }
+  }
+
+  const dataDirMatchesConfig = configuredDbPath && detectedDataRoot
+    ? normalizeComparablePath(configuredDbPath) === normalizeComparablePath(detectedDataRoot)
+    : null
+
+  return {
+    running,
+    viewFiltered,
+    version,
+    loadedDir,
+    detectedDataRoot,
+    detectedAccounts,
+    dataDirMatchesConfig,
+  }
+}
+
 export async function runDoctor(): Promise<DoctorReport> {
   const python = await checkPythonDeps()
+  const dbPath = String(configService.get('dbPath') || '')
   const ntDbPath = String(configService.get('ntDbPath') || '')
   const contactDbPath = String(configService.get('contactDbPath') || '')
-  const config = {
+  const dbPathExists = Boolean(dbPath && existsSync(dbPath))
+  const hasNtDbPath = Boolean(ntDbPath && existsSync(ntDbPath))
+  const hasContactDbPath = Boolean(contactDbPath && existsSync(contactDbPath))
+  const machineKeyMismatch = configService.hasMachineKeyMismatch()
+  const stalePaths = Boolean((dbPath && !dbPathExists) || (ntDbPath && !hasNtDbPath))
+  const config: DoctorReport['config'] = {
     configured: configService.isConfigured(),
     dataVersion: String(configService.get('dataVersion') || ''),
-    hasDbPath: Boolean(configService.get('dbPath')),
-    hasNtDbPath: Boolean(ntDbPath && existsSync(ntDbPath)),
-    hasContactDbPath: Boolean(contactDbPath && existsSync(contactDbPath)),
+    hasDbPath: Boolean(dbPath),
+    dbPathExists,
+    hasNtDbPath,
+    hasContactDbPath,
     hasDbKeyMap: Boolean(configService.get('dbKeyMap')),
     hasContactKey: Boolean(configService.get('contactKey') && configService.get('contactSalt')),
+    stalePaths,
+    machineKeyMismatch,
   }
+
+  const client = await collectClientInfo(dbPath)
 
   let database: DoctorReport['database'] = { readable: false, sampleSessions: 0 }
   if (python.missing.length > 0) {
     database = { readable: false, sampleSessions: 0, error: `缺少 Python 依赖: ${python.missing.join(', ')}` }
+  } else if (machineKeyMismatch) {
+    database = { readable: false, sampleSessions: 0, error: '配置密钥来自其他电脑或用户名变更，无法在本机解密' }
+  } else if (stalePaths) {
+    database = { readable: false, sampleSessions: 0, error: '配置的微信数据路径在本机不存在' }
   } else {
     const probe = await chatService.listSessionsDetailed(undefined, 1)
     if (probe.sessions.length > 0 && !probe.failure) {
@@ -174,22 +349,34 @@ export async function runDoctor(): Promise<DoctorReport> {
     ? await querySearchIndexStatus()
     : { built: false, error: 'Python 依赖未就绪' }
 
-  const ok = python.missing.length === 0 && config.configured && database.readable
+  const diagnosis = classifyDoctorDiagnosis({
+    platform: process.platform,
+    missingPythonDeps: python.missing,
+    client,
+    config,
+    database,
+  })
+  const ok = diagnosis.code === 'ok'
   return {
     ok,
     nodeVersion: process.version,
     platform: process.platform,
     python,
+    client,
     config,
     database,
     searchIndex,
+    diagnosis,
   }
 }
 
-function applyScanResultToConfig(r: Record<string, any>): void {
+function applyScanResultToConfig(r: Record<string, any>, opts?: { forceUpdate?: boolean }): void {
   if (!r.ok || !r.keys || typeof r.keys !== 'object') return
+  const forceUpdate = Boolean(opts?.forceUpdate)
+  const hadMismatch = configService.hasMachineKeyMismatch()
+  configService.set('dataVersion', '4.x')
   configService.set('dbKeyMap', JSON.stringify(mergeKeyMap(configService.get('dbKeyMap'), r.keys)))
-  if (r.primary && !configService.get('ntKey') && !configService.get('ntSalt')) {
+  if (r.primary && (forceUpdate || hadMismatch || !configService.get('ntKey') || !configService.get('ntSalt'))) {
     configService.set('ntSalt', String(r.primary.salt))
     configService.set('ntKey', String(r.primary.key))
   }
@@ -203,6 +390,7 @@ function applyScanResultToConfig(r: Record<string, any>): void {
     },
     existsSync,
     join,
+    { replaceStale: true },
   )
   if (fill.dbPath) configService.set('dbPath', fill.dbPath)
   if (fill.wxid) configService.set('wxid', fill.wxid)
@@ -210,11 +398,13 @@ function applyScanResultToConfig(r: Record<string, any>): void {
   if (fill.contactDbPath) configService.set('contactDbPath', fill.contactDbPath)
 
   const contactPath = configService.get('contactDbPath')
-  if ((!configService.get('contactKey') || !configService.get('contactSalt')) && contactPath && existsSync(contactPath)) {
+  if (contactPath && existsSync(contactPath)) {
     try {
       const salt = readFileSync(contactPath).subarray(0, 16).toString('hex')
       const key = (r.keys as Record<string, string>)[salt]
-      if (key) {
+      const currentSalt = configService.get('contactSalt')
+      const currentKey = configService.get('contactKey')
+      if (key && (forceUpdate || hadMismatch || !currentKey || !currentSalt || currentSalt !== salt)) {
         configService.set('contactSalt', salt)
         configService.set('contactKey', key)
       }
@@ -253,7 +443,15 @@ export async function runReady(opts: ReadyOptions = {}): Promise<ReadyReport> {
   if (!venvStep.ok) {
     keysStep = { ok: false, action: 'failed', detail: '跳过：Python 依赖未就绪' }
   } else {
-    const initialProbe = opts.rescan ? null : await chatService.listSessionsDetailed(undefined, 1)
+    const existingDbPath = String(configService.get('dbPath') || '')
+    const existingNtDbPath = String(configService.get('ntDbPath') || '')
+    const machineMismatch = configService.hasMachineKeyMismatch()
+    const hasStalePaths = Boolean(
+      (existingDbPath && !existsSync(existingDbPath))
+      || (existingNtDbPath && !existsSync(existingNtDbPath)),
+    )
+    const canTryFastPath = !opts.rescan && !machineMismatch && !hasStalePaths
+    const initialProbe = canTryFastPath ? await chatService.listSessionsDetailed(undefined, 1) : null
     if (initialProbe && !initialProbe.failure && initialProbe.sessions.length > 0) {
       keysStep = { ok: true, action: 'fast-path', detail: '本地配置与数据库已可读（跳过重复扫描）' }
     } else if (process.platform !== 'win32') {
@@ -265,39 +463,62 @@ export async function runReady(opts: ReadyOptions = {}): Promise<ReadyReport> {
           : 'Linux 请先运行: wx raw capture-passphrase',
       }
     } else {
-      const scanScript = join(pkgRoot, 'scripts', 'dbkey_scan.py')
+      let clientRunning: boolean | null = null
       try {
-        const { stdout } = await execFileAsync(
-          getPythonCommand(),
-          [scanScript, '--json', '--time-budget', String(timeBudget)],
-          { timeout: 900_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, env: createPythonProcessEnv({}) },
-        )
-        const parsed = parseLastJsonLine(stdout)
-        if (!parsed || !parsed.ok) {
-          keysStep = { ok: false, action: 'failed', detail: String(parsed?.error || '内存扫描未命中（请确认微信桌面端已登录）') }
-        } else {
-          applyScanResultToConfig(parsed)
-          const recheck = await chatService.listSessionsDetailed(undefined, 1)
-          if (recheck.failure) {
-            keysStep = {
-              ok: false,
-              action: 'failed',
-              detail: `已写入密钥但读库失败: ${recheck.failure.message}`,
-              verifiedCount: parsed.verifiedCount,
-              saltTotal: parsed.saltTotal,
-            }
+        const facts = await detectWechatClient()
+        if (!facts.viewFiltered) clientRunning = Boolean(facts.running)
+      } catch {
+        clientRunning = null
+      }
+      if (clientRunning === false) {
+        keysStep = {
+          ok: false,
+          action: 'failed',
+          detail: '未检测到正在运行的微信客户端 (Weixin.exe)，请先启动并登录微信桌面端，再运行: wx ready',
+        }
+      } else {
+        const scanScript = join(pkgRoot, 'scripts', 'dbkey_scan.py')
+        try {
+          const { stdout } = await execFileAsync(
+            getPythonCommand(),
+            [scanScript, '--json', '--time-budget', String(timeBudget)],
+            { timeout: 900_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, env: createPythonProcessEnv({}) },
+          )
+          const parsed = parseLastJsonLine(stdout)
+          if (!parsed || !parsed.ok) {
+            const rawErr = String(parsed?.error || '内存扫描未命中（请确认微信桌面端已登录）')
+            const hint = /OpenProcess|管理员/i.test(rawErr)
+              ? '（请以管理员权限打开终端后重试 wx ready）'
+              : ''
+            keysStep = { ok: false, action: 'failed', detail: `${rawErr}${hint}` }
           } else {
-            keysStep = {
-              ok: true,
-              action: 'scanned',
-              detail: `扫描并配置 ${parsed.verifiedCount}/${parsed.saltTotal} 个库`,
-              verifiedCount: parsed.verifiedCount,
-              saltTotal: parsed.saltTotal,
+            applyScanResultToConfig(parsed, { forceUpdate: Boolean(opts.rescan || machineMismatch || hasStalePaths) })
+            const recheck = await chatService.listSessionsDetailed(undefined, 1)
+            if (recheck.failure) {
+              keysStep = {
+                ok: false,
+                action: 'failed',
+                detail: `已写入密钥但读库失败: ${recheck.failure.message}`,
+                verifiedCount: parsed.verifiedCount,
+                saltTotal: parsed.saltTotal,
+              }
+            } else {
+              keysStep = {
+                ok: true,
+                action: 'scanned',
+                detail: `扫描并配置 ${parsed.verifiedCount}/${parsed.saltTotal} 个库`,
+                verifiedCount: parsed.verifiedCount,
+                saltTotal: parsed.saltTotal,
+              }
             }
           }
+        } catch (e: any) {
+          const rawErr = String(e?.message || e).slice(0, 200)
+          const hint = /OpenProcess|管理员|EACCES|EPERM/i.test(rawErr)
+            ? '（请以管理员权限打开终端后重试 wx ready）'
+            : ''
+          keysStep = { ok: false, action: 'failed', detail: `${rawErr}${hint}` }
         }
-      } catch (e: any) {
-        keysStep = { ok: false, action: 'failed', detail: String(e?.message || e).slice(0, 200) }
       }
     }
   }

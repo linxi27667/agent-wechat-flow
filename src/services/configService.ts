@@ -402,14 +402,28 @@ export class ConfigService {
     this.setContextTokens(tokens)
   }
 
+  hasMachineKeyMismatch(): boolean {
+    const dbKeyFields: Array<keyof CliConfig> = [
+      'dbKeyMap', 'ntKey', 'decryptKey', 'decryptKey3x', 'contactKey',
+    ]
+    for (const key of dbKeyFields) {
+      const raw = this.config[key]
+      if (typeof raw === 'string' && raw.startsWith(LOCK_PREFIX) && !this.lockDecrypt(raw)) {
+        return true
+      }
+    }
+    return false
+  }
+
   isConfigured(): boolean {
     // dbKeyMap 是「扫内存得到的按盐密钥表」：全新机器上 hook 取不到口令、但扫描能拿到
     // 每个库的 key 时，配置里只有 dbPath + dbKeyMap。这种配置**是可用的**，
     // 不认它会让用户「明明 scan 成功却被告知没初始化」。
-    const hasKeyMap = !!this.config.dbKeyMap
-    const has4x = !!(this.config.dbPath && (this.config.decryptKey || hasKeyMap))
-    const has3x = !!(this.config.dbPath3x && this.config.decryptKey3x)
-    const hasNt = !!(this.config.ntDbPath && ((this.config.ntKey && this.config.ntSalt) || hasKeyMap))
+    // 这里必须读取**解密后的值**：从其他机器拷来的 `lock:` 密文在本机解不开时不能误报已初始化。
+    const hasKeyMap = !!this.get('dbKeyMap')
+    const has4x = !!(this.get('dbPath') && (this.get('decryptKey') || hasKeyMap))
+    const has3x = !!(this.get('dbPath3x') && this.get('decryptKey3x'))
+    const hasNt = !!(this.get('ntDbPath') && ((this.get('ntKey') && this.get('ntSalt')) || hasKeyMap))
     return has4x || has3x || hasNt
   }
 

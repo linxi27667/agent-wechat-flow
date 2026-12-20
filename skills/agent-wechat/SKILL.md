@@ -13,8 +13,9 @@ description: Read, search, mirror, brief, watch, extract documents/media/voices,
 
 ```powershell
 # 个人微信（WeChat 4.x）
-wx doctor --format json     # 纯只读检查（已脱敏，绝不打印密钥或聊天内容）
-wx ready --format json      # 自动补齐 Python venv、内存扫描取钥并刷新全文索引
+wx doctor --format json     # 纯只读检查（已脱敏，自动诊断换机密钥不匹配、失效路径、微信未运行与缺依赖）
+wx ready --format json      # 自动补齐 Python venv（重试回退清华镜像）、内存扫描取钥并刷新全文索引
+wx ready --rescan           # 更换电脑、用户名变更或微信数据目录移动后强制重扫并覆盖失效配置
 
 # 企业微信（WXWork 5.x）
 wecom doctor --format json  # 检查 wecom-bridge.exe、WXWork 账号与 DPAPI 密钥状态

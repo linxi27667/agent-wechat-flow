@@ -170,6 +170,19 @@ export async function planSetup(opts: {
   }
 }
 
+export function buildPipInstallArgs(
+  packages: string[],
+  attempt: number,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const args = ['-m', 'pip', 'install', '--disable-pip-version-check']
+  if (attempt >= 2 && !env.PIP_INDEX_URL) {
+    args.push('-i', 'https://pypi.tuna.tsinghua.edu.cn/simple', '--trusted-host', 'pypi.tuna.tsinghua.edu.cn')
+  }
+  args.push(...packages)
+  return args
+}
+
 export async function runSetup(plan: SetupPlan, onLine?: (line: string) => void): Promise<SetupResult> {
   const steps: SetupStep[] = []
   const say = (line: string) => onLine?.(line)
@@ -263,8 +276,11 @@ export async function runSetup(plan: SetupPlan, onLine?: (line: string) => void)
     let lastError: unknown = null
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        say(attempt === 1 ? label : `重试（第 1 次失败：${pipDetail(lastError)}）...`)
-        await execFileAsync(plan.venvPython, ['-m', 'pip', 'install', '--disable-pip-version-check', ...packages], {
+        const useMirror = attempt >= 2 && !process.env.PIP_INDEX_URL
+        say(attempt === 1
+          ? label
+          : `重试（第 1 次失败：${pipDetail(lastError)}${useMirror ? '，本次临时改用清华 PyPI 镜像' : ''}）...`)
+        await execFileAsync(plan.venvPython, buildPipInstallArgs(packages, attempt), {
           windowsHide: true,
           timeout: 600_000,
           maxBuffer: 10 * 1024 * 1024,
