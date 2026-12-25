@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -18,16 +18,22 @@ import {
 import type { ChatDataProvider } from '../src/wx/provider.js'
 import type { Message } from '../src/types.js'
 
-function mockProvider(messagesToReturn: Message[]): ChatDataProvider {
+function mockProvider(messagesToReturn: Message[] | (() => Message[])): ChatDataProvider {
+  const get = () => (typeof messagesToReturn === 'function' ? messagesToReturn() : messagesToReturn)
   return {
     listSessions: async () => [],
     listSessionsDetailed: async () => ({ sessions: [] }),
     listContacts: async () => [],
-    getMessages: async () => messagesToReturn,
-    getMessagesDetailed: async () => ({ messages: messagesToReturn }),
-    getMessagesInRange: async () => messagesToReturn,
+    getMessages: async () => get(),
+    getMessagesDetailed: async () => ({ messages: get() }),
+    getMessagesInRange: async () => get(),
   }
 }
+
+const VALID_1X1_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
 
 test('webhook 别名增删改查与 key 掩码脱敏', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wx-webhook-test-'))
@@ -92,7 +98,7 @@ test('wecom webhook 推送文本/Markdown/图片、错误码识别与 10 分钟�
     const okUrl = `http://127.0.0.1:${port}/cgi-bin/webhook/send?key=oksecret99`
     const failUrl = `http://127.0.0.1:${port}/cgi-bin/webhook/send?key=failsecret99`
     const imgPath = join(dir, 'sample.png')
-    writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02, 0x03]))
+    writeFileSync(imgPath, VALID_1X1_PNG)
 
     // 1. Default dry-run never sends HTTP
     const dry = await executeSend({
@@ -214,20 +220,24 @@ console.log(JSON.stringify({ ok: true, disposition: { delivery: 'executed_unveri
 
     const nowSec = Math.floor(Date.now() / 1000)
 
-    // 1. DB readback sees sent self message -> upgraded to delivery='verified', dbVerified=true
-    const verifiedProvider = mockProvider([
-      {
-        localId: 901,
-        serverId: '901',
-        localType: 1,
-        createTime: nowSec,
-        isSend: 1,
-        senderUsername: null,
-        content: '请核对明日试产清单',
-        rawContent: '请核对明日试产清单',
-        parsedContent: '请核对明日试产清单',
-      },
-    ])
+    // 1. DB readback sees NEW sent self message (absent before send watermark) -> upgraded to delivery='verified', dbVerified=true
+    const verifiedProvider = mockProvider(() =>
+      existsSync(capturedFile)
+        ? [
+            {
+              localId: 901,
+              serverId: '901',
+              localType: 1,
+              createTime: nowSec,
+              isSend: 1,
+              senderUsername: null,
+              content: '请核对明日试产清单',
+              rawContent: '请核对明日试产清单',
+              parsedContent: '请核对明日试产清单',
+            },
+          ]
+        : [],
+    )
     const resOk = await executeSend({
       channel: 'desktop',
       source: 'wecom',

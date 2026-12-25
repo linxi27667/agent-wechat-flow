@@ -6,16 +6,21 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { formatCapabilitiesText, inspectCapabilities } from '../src/wx/capabilities.js'
 import {
+  detectRiskControlSignal,
   ensureNativeDesktopHelper,
   isStrictHeaderLineMatch,
   runNativeDesktopEnv,
 } from '../src/wx/nativeDesktop.js'
 import {
+  checkDesktopRateLimit,
+  checkRiskCooldown,
+  clearRiskCooldown,
   executeSend,
   extractBridgeError,
   formatSendLedger,
   navigateToChatSession,
   readSendLedger,
+  recordRiskCooldown,
   recordSendLedger,
   resolveDesktopEngine,
   splitMarkdownForWebhook,
@@ -311,7 +316,13 @@ test('isStrictHeaderLineMatch 支持偏旁折叠/人数后缀并拦截误匹配�
   assert.equal(isStrictHeaderLineMatch('文 制专 输 且力 手', '文件传输助手'), true)
   assert.equal(isStrictHeaderLineMatch('文件传输且力手', '文件传输助手'), true)
   assert.equal(isStrictHeaderLineMatch('研发联调群 (12)', '研发联调群'), true)
+  assert.equal(isStrictHeaderLineMatch('组·项目质量客诉跟进', '组-项目质量客诉跟进'), true)
+  assert.equal(isStrictHeaderLineMatch('组·项目质0客诉跟进', '组-项目质量客诉跟进'), true)
   assert.equal(isStrictHeaderLineMatch('另一位同事', '文件传输助手'), false)
+  assert.equal(isStrictHeaderLineMatch('组-日常协作沟通群', '组-项目质量客诉跟进'), false)
+  // 短名称严格性不放宽（长度差 1 或编辑距离 > 1 必须拒绝）
+  assert.equal(isStrictHeaderLineMatch('文件传手', '文件传输助手'), false)
+  assert.equal(isStrictHeaderLineMatch('文件传输aa', '文件传输助手'), false)
 
   const eng = resolveDesktopEngine()
   assert.equal(eng.mode, 'builtin-win32')
@@ -322,6 +333,140 @@ test('isStrictHeaderLineMatch 支持偏旁折叠/人数后缀并拦截误匹配�
     assert.ok(exePath.endsWith('.exe'))
     const env = await runNativeDesktopEnv()
     assert.equal(env.ok, true)
+    assert.equal(env.dpiAwareness, 'per-monitor-v2')
     assert.ok(Array.isArray(env.ocrLanguages))
+  }
+})
+
+test('detectRiskControlSignal 覆盖限流/安全验证/掉线正对照并避免正常标题误报', () => {
+  const rate = detectRiskControlSignal('操作过于频繁，请稍后再试')
+  assert.equal(rate.triggered, true)
+  assert.equal(rate.code, 'RISK_CONTROL_RATE_LIMIT')
+
+  const verify = detectRiskControlSignal('请完成安全验证，拖动下方滑块')
+  assert.equal(verify.triggered, true)
+  assert.equal(verify.code, 'RISK_CONTROL_VERIFY')
+
+  const logout = detectRiskControlSignal('账号已在其他设备登录，已退出登录')
+  assert.equal(logout.triggered, true)
+  assert.equal(logout.code, 'SESSION_LOGGED_OUT')
+
+  assert.equal(detectRiskControlSignal('组-项目质量客诉跟进 (40)').triggered, false)
+  assert.equal(detectRiskControlSignal('文件传输助手').triggered, false)
+  assert.equal(detectRiskControlSignal('').triggered, false)
+})
+
+test('desktop 滑动窗口频控与风控冷却熔断门禁（隔离数据源、支持显式 bypass）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wx-v42-ratelimit-'))
+  const prevLocal = process.env.LOCALAPPDATA
+  process.env.LOCALAPPDATA = dir
+
+  try {
+    const bridgeDir = join(dir, 'MockBridge')
+    mkdirSync(join(bridgeDir, 'cli'), { recursive: true })
+    mkdirSync(join(bridgeDir, 'lib', 'automation', 'scenes'), { recursive: true })
+    writeFileSync(join(bridgeDir, 'lib', 'automation', 'scenes', 'desktopChat.js'), '// stub\n')
+    writeFileSync(
+      join(bridgeDir, 'cli', 'agent.cjs'),
+      `console.log(JSON.stringify({ ok: true, disposition: { delivery: 'executed_unverified', retry: 'unsafe' } }));\n`,
+      'utf8',
+    )
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    // 写入 5 条 wecom 桌面有效记录（超过 wecom 3/分钟 保守上限）
+    for (let i = 0; i < 5; i++) {
+      recordSendLedger({
+        ts: nowSec - 10 - i,
+        dedupeKey: `wc_${i}`,
+        channel: 'desktop',
+        source: 'wecom',
+        displayName: '测试群',
+        itemCount: 1,
+        delivery: 'verified',
+        retry: 'not_needed',
+      })
+    }
+    // 再写入 2 条 not_delivered（不应计入配额）
+    for (let i = 0; i < 2; i++) {
+      recordSendLedger({
+        ts: nowSec - 5,
+        dedupeKey: `nd_${i}`,
+        channel: 'desktop',
+        source: 'wecom',
+        displayName: '测试群',
+        itemCount: 1,
+        delivery: 'not_delivered',
+        retry: 'safe',
+      })
+    }
+
+    const wecomStatus = checkDesktopRateLimit('wecom', { nowSec })
+    assert.equal(wecomStatus.allowed, false)
+    assert.equal(wecomStatus.minuteCount, 5)
+    assert.equal(wecomStatus.hourCount, 5)
+
+    // 微信配额与企微相互隔离
+    const wechatStatus = checkDesktopRateLimit('wechat', { nowSec })
+    assert.equal(wechatStatus.allowed, true)
+    assert.equal(wechatStatus.minuteCount, 0)
+
+    // 频控阻断返回 delivery='not_delivered', retry='safe'
+    const blocked = await executeSend({
+      channel: 'desktop',
+      source: 'wecom',
+      target: 'R:100',
+      displayName: '测试群',
+      provider: emptyProvider(),
+      items: [{ type: 'text', text: '第6条测试' }],
+      bridgeDir,
+      execute: true,
+      verifyDb: false,
+    })
+    assert.equal(blocked.success, false)
+    assert.equal(blocked.delivery, 'not_delivered')
+    assert.equal(blocked.retry, 'safe')
+    assert.match(blocked.error || '', /分钟频控/)
+
+    // bypassRateLimit=true 可显式放行
+    const bypassed = await executeSend({
+      channel: 'desktop',
+      source: 'wecom',
+      target: 'R:100',
+      displayName: '测试群',
+      provider: emptyProvider(),
+      items: [{ type: 'text', text: '显式放行测试' }],
+      bridgeDir,
+      bypassRateLimit: true,
+      execute: true,
+      verifyDb: false,
+    })
+    assert.equal(bypassed.success, true)
+
+    // 风控冷却写入、查询、阻断（retry='unsafe'）、过期解除与手动清理
+    recordRiskCooldown('wechat', '操作过于频繁', 1800, nowSec)
+    assert.equal(checkRiskCooldown('wechat', nowSec + 100).active, true)
+    assert.equal(checkRiskCooldown('wechat', nowSec + 1801).active, false)
+
+    const coolBlocked = await executeSend({
+      channel: 'desktop',
+      source: 'wechat',
+      target: 'wxid_1',
+      displayName: '文件传输助手',
+      provider: emptyProvider(),
+      items: [{ type: 'text', text: '冷却期内消息' }],
+      bridgeDir,
+      execute: true,
+      verifyDb: false,
+    })
+    assert.equal(coolBlocked.success, false)
+    assert.equal(coolBlocked.delivery, 'not_delivered')
+    assert.equal(coolBlocked.retry, 'unsafe')
+    assert.match(coolBlocked.error || '', /风控冷却熔断/)
+
+    clearRiskCooldown('wechat')
+    assert.equal(checkRiskCooldown('wechat', nowSec + 10).active, false)
+  } finally {
+    process.env.LOCALAPPDATA = prevLocal
+    rmSync(dir, { recursive: true, force: true })
   }
 })

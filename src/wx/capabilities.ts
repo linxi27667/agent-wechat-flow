@@ -3,14 +3,17 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { resolveDocPythonCommand } from './doc.js'
-import { discoverDesktopBridge, loadWebhookAliases, readSendLedger, resolveDesktopEngine } from './send.js'
+import { checkRiskCooldown, discoverDesktopBridge, inspectLedgerHealth, loadWebhookAliases, readSendLedger, resolveDesktopEngine } from './send.js'
 
 export interface PlatformCapabilities {
   delivery: {
     desktopEngine: { available: boolean; mode: 'builtin-win32' | 'external' | 'none'; detail: string }
     desktopBridge: { available: boolean; agentDesktopReady: boolean; dir?: string }
+    riskCooldown: { wechat: boolean; wecom: boolean }
     webhookAliases: number
     sendLedgerEntries: number
+    unresolvedSendCount: number
+    ledgerStatus: 'ok' | 'missing' | 'corrupted'
   }
   multimodal: {
     docPython: string
@@ -34,6 +37,9 @@ export function inspectCapabilities(): PlatformCapabilities {
   const bridge = discoverDesktopBridge()
   const webhooks = loadWebhookAliases()
   const ledger = readSendLedger({ limit: 200 })
+  const ledgerHealth = inspectLedgerHealth()
+  const wechatCooldown = checkRiskCooldown('wechat').active
+  const wecomCooldown = checkRiskCooldown('wecom').active
 
   const docPy = resolveDocPythonCommand()
   const docEngines = {
@@ -84,8 +90,11 @@ export function inspectCapabilities(): PlatformCapabilities {
       desktopBridge: bridge.available
         ? { available: true, agentDesktopReady: bridge.agentDesktopReady, dir: bridge.dir }
         : { available: false, agentDesktopReady: bridge.agentDesktopReady },
+      riskCooldown: { wechat: wechatCooldown, wecom: wecomCooldown },
       webhookAliases: Object.keys(webhooks.webhooks).length,
       sendLedgerEntries: ledger.length,
+      unresolvedSendCount: ledgerHealth.unresolvedCount,
+      ledgerStatus: ledgerHealth.status,
     },
     multimodal: {
       docPython: docPy,
@@ -102,8 +111,12 @@ export function formatCapabilitiesText(cap: PlatformCapabilities): string {
   const e = cap.multimodal.docEngines
   const yn = (v: boolean) => (v ? 'Y' : 'N')
   const extNote = !eng.available && b.available && !b.agentDesktopReady ? ' | externalBridge=MISSING_AGENT_DESKTOP' : ''
+  const cool = cap.delivery.riskCooldown
+  const coolNote = cool.wechat || cool.wecom ? ` | cooldown[wx=${yn(cool.wechat)},wecom=${yn(cool.wecom)}]` : ''
+  const unresNote = cap.delivery.unresolvedSendCount > 0 ? ` | unresolved=${cap.delivery.unresolvedSendCount}` : ''
+  const healthNote = cap.delivery.ledgerStatus === 'corrupted' ? ' | ledger=CORRUPTED' : ''
   return [
-    `delivery: desktopEngine=${eng.mode}(${eng.available ? 'OK' : 'MISSING'})${extNote} | webhooks=${cap.delivery.webhookAliases} | ledger=${cap.delivery.sendLedgerEntries}`,
+    `delivery: desktopEngine=${eng.mode}(${eng.available ? 'OK' : 'MISSING'})${extNote} | webhooks=${cap.delivery.webhookAliases} | ledger=${cap.delivery.sendLedgerEntries}${unresNote}${healthNote}${coolNote}`,
     `multimodal: docPy=${cap.multimodal.docPython} [fitz=${yn(e.pymupdf)} pypdf=${yn(e.pypdf)} openpyxl=${yn(e.openpyxl)} docx=${yn(e.docx)} pptx=${yn(e.pptx)}] | ffmpeg=${yn(cap.multimodal.ffmpeg)} | wxDatKey=${yn(cap.multimodal.wxDatKeyCached)}`,
   ].join('\n')
 }

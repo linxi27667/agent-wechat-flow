@@ -1,4 +1,4 @@
-# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v4.1）
+# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v4.5.0）
 
 > 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**、**企业微信（`wecom` / `wx --source wecom`）**与**跨平台双源聚合（`im` / `--source all`）**本地只读查询及受控安全发送——**单仓零外部依赖自闭环（克隆本仓即可读+多模态+发送+读库回验，无需任何外部桥接器或 `agent-desktop.exe`）**、无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、全维能力探针（`doctor`）、并发多群读取（`im read "群A,群B"`）、多模态提取（`--with-media` / `doc` / `voice`）、安全跳转与回复闭环（`open` / `reply` / `send` / `send-log` / `webhook`，默认 `--dry-run`、10 分钟防重、Markdown 自动分片、内置 Win32+WinRT 桌面发送 + 本地库回读四态校验）、简报/日报直推（`briefing/digest --push-webhook`）、上下文检索（`grep -C`）、实时只读流监听（`watch`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取/定位（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
 
@@ -111,6 +111,24 @@ im open "联系人或群名"                                          # 默认 d
 wecom reply "联系人或群名" --context 6 -m "已核对"               # 默认 dry-run 展示上下文 + 草稿；加 --execute 才发送
 im briefing --since 24h --push-webhook ops-bot                  # 默认 dry-run 预检分片与脱敏地址；加 --execute 推送
 im send-log -n 20
+```
+
+### v4.5.0 发送可靠性底座与企微防风控加固（兼容 v4.0–v4.2 全部能力）
+
+- **原子持久化状态锁与损坏备份（`src/wx/sendStore.ts`）**：台账与冷却状态统一采用同目录临时文件 + `fsync` + 重命名原子落盘；损坏 JSON 自动备份为 `.corrupt.<ts>` 而非静默清空；台账超 500 条裁剪时**永不丢失未决条目**。
+- **跨进程全局桌面互斥锁与锁序防 TOCTOU（`src/wx/desktopLock.ts`）**：Windows Named Mutex（`Global/Local\AgentWechatFlowDesktopLock`）+ 原子锁文件串行化所有 `wx` / `wecom` 桌面写操作；频控、风控冷却、防重与预占位检查全部收敛到锁内执行，并发返回 `DESKTOP_BUSY`（`retry=safe`）。
+- **崩溃自愈、永久未决防重与 CLI 对账（`send-reconcile`）**：发送前原子写入 `sending` 并绑定进程 PID；死 PID / 超时孤儿记录自动收敛为 `unknown/unsafe`；未决记录跨 30 天仍阻断重复派发，须经 `wx send-reconcile <attemptId> --verify-db` 或人工凭据（`--resolution`/`--evidence`/`--operator`）闭环核销；`send-log --unresolved` 筛选未决条目。
+- **预发水位线回验、摘要绑定与必审策略**：派发前采集 `localId` / `createTime` / 已知己方键水位线，发后做 1-to-1 逐条匹配防假阳性；`dry-run` 输出 SHA-256 `confirmDigest`，可通过 `--confirm-digest` 防篡改，并支持 `WX_CONFIRM_POLICY_PATH`（默认 `%LOCALAPPDATA%\agent-wechat-flow\confirm-policy.json`）配置必审目标。
+- **附件结构校验与 Webhook 全批前置校验（`src/wx/mediaValidate.ts`）**：拦截敏感路径（`.ssh`/`.env`/`.pem`/密钥/聊天 DB）与伪装可执行文件，校验 PNG/JPEG/GIF/WebP/BMP/PDF/OOXML 魔数与结构，Webhook 在发出第 1 条 HTTP 前完成整批校验并严格解析 JSON `errcode === 0` 回执。
+- **低噪桌面发送与 Webhook 优先路由**：企微 `send --via auto` 对已用 `--chat` 绑定群名的内部群优先直推群机器人 Webhook，其余走内置 `builtin-win32`（Per-Monitor V2 DPI、阴影/工具壳窗过滤、`PrintWindow` 后台无感预检、`direct` 低事件模式、分源频控与冷却、多行 `--text-file`/`--stdin` 及 `.ps1` shim、`--stage-only` 半自动草稿、自动还窗还鼠与风控弹窗全窗补扫）；`wecom-bridge` 新增 `--no-probe` / `WECOM_NO_MEMORY_PROBE=1` DPAPI 缓存硬守卫。
+
+```powershell
+im send-log --unresolved -n 20                                          # 查看未决/中断发送条目
+im send-reconcile --recover-interrupted                                 # 回收已退出进程的孤儿 sending 条目
+wx send-reconcile <attemptId> --verify-db                               # 重新回查本地聊天库自动核销
+wecom webhook add ops-bot "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." --chat "示例群"
+wecom send "示例群" --text-file draft.txt                               # 推荐：避免 cmd.exe 截断多行正文
+wecom send "示例群" --text-file draft.txt --stage-only --execute        # 半自动：仅填入草稿待人工回车
 ```
 
 ---

@@ -217,8 +217,11 @@ test('formatCapabilitiesText omits MISSING_AGENT_DESKTOP when builtin-win32 engi
     delivery: {
       desktopEngine: { available: true, mode: 'builtin-win32', detail: 'ok' },
       desktopBridge: { available: true, agentDesktopReady: false, dir: 'C:\\stub' },
+      riskCooldown: { wechat: false, wecom: false },
       webhookAliases: 0,
       sendLedgerEntries: 2,
+      unresolvedSendCount: 0,
+      ledgerStatus: 'ok',
     },
     multimodal: {
       docPython: 'python',

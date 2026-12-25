@@ -77,6 +77,7 @@ struct ProbeStats {
 fn ensure_key(
     account: &DiscoveredAccount,
     force_probe: bool,
+    allow_probe: bool,
 ) -> Result<(Zeroizing<[u8; 16]>, &'static str, String, Option<ProbeStats>), String> {
     let keystore = dpapi::default_keystore_path();
     let Some(target) = validation_target_for_account(account)? else {
@@ -90,6 +91,13 @@ fn ensure_key(
                 return Ok((cached, "reused", fp, None));
             }
         }
+    }
+
+    if !allow_probe {
+        return Err(
+            "KEY_CACHE_REQUIRED: cached DPAPI key missing or invalid and memory probe is disabled (--no-probe / WECOM_NO_MEMORY_PROBE=1)"
+                .to_owned(),
+        );
     }
 
     let outcome = probe_running_wxwork(&target)?;
@@ -158,11 +166,13 @@ fn cmd_discover(args: &[String]) {
 fn cmd_probe(args: &[String]) {
     let data_dir = parse_flag_value(args, "--data-dir").map(PathBuf::from);
     let force = has_flag(args, "--force");
+    let no_probe = has_flag(args, "--no-probe")
+        || env::var("WECOM_NO_MEMORY_PROBE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let account = match select_account(data_dir.as_deref()) {
         Ok(a) => a,
         Err(e) => fail("DISCOVERY_FAILED", &e),
     };
-    let (_key, action, fp, stats) = match ensure_key(&account, force) {
+    let (_key, action, fp, stats) = match ensure_key(&account, force, !no_probe) {
         Ok(res) => res,
         Err(e) => fail("PROBE_FAILED", &e),
     };
@@ -183,6 +193,8 @@ fn cmd_probe(args: &[String]) {
 fn cmd_sync(args: &[String]) {
     let data_dir = parse_flag_value(args, "--data-dir").map(PathBuf::from);
     let force_probe = has_flag(args, "--probe");
+    let no_probe = has_flag(args, "--no-probe")
+        || env::var("WECOM_NO_MEMORY_PROBE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let account = match select_account(data_dir.as_deref()) {
         Ok(a) => a,
         Err(e) => fail("DISCOVERY_FAILED", &e),
@@ -191,7 +203,7 @@ fn cmd_sync(args: &[String]) {
         .map(PathBuf::from)
         .unwrap_or_else(|| default_snapshot_root().join(&account.source_id));
 
-    let (key, key_action, fp, _strategy) = match ensure_key(&account, force_probe) {
+    let (key, key_action, fp, _strategy) = match ensure_key(&account, force_probe, force_probe || !no_probe) {
         Ok(res) => res,
         Err(e) => fail("KEY_UNAVAILABLE", &e),
     };
@@ -243,7 +255,7 @@ fn main() {
         _ => {
             fail(
                 "USAGE",
-                "usage: wecom-bridge <discover|probe|sync|clean> [--data-dir <dir>] [--out-dir <dir>] [--force] [--probe]",
+                "usage: wecom-bridge <discover|probe|sync|clean> [--data-dir <dir>] [--out-dir <dir>] [--force] [--probe] [--no-probe]",
             );
         }
     }

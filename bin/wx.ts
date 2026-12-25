@@ -37,6 +37,7 @@ import {
   type WxFormat,
 } from '../src/wx/format.js'
 import { extractWxMedia } from '../src/wx/media.js'
+import type { DesktopPacingMode } from '../src/wx/nativeDesktop.js'
 import { runMirror, type MirrorFormat } from '../src/wx/mirror.js'
 import { runDoctor, runReady, type DoctorReport, type ReadyReport } from '../src/wx/ready.js'
 import type { ChatDataProvider } from '../src/wx/provider.js'
@@ -44,7 +45,9 @@ import { resolveWxTalker, type ResolvedTalker } from '../src/wx/resolver.js'
 import { assertSafeOutputPath, defaultExternalMediaDir, writeSafeOutputFile } from '../src/wx/safety.js'
 import {
   addWebhookAlias,
+  collectSendItems,
   executeSend,
+  findWebhookForChat,
   formatNavigateReport,
   formatSendLedger,
   formatSendReport,
@@ -52,11 +55,15 @@ import {
   maskWebhookUrl,
   navigateToChatSession,
   readSendLedger,
+  reconcileInterruptedSends,
+  reconcileSendAttempt,
   removeWebhookAlias,
+  resolveWecomSendRoute,
   resolveWebhookTarget,
   splitMarkdownForWebhook,
   type DesktopBackendMode,
   type SendItem,
+  type SendResolutionType,
 } from '../src/wx/send.js'
 import { computeGlobalStats, computeTalkerStats, formatGlobalStats, formatTalkerStats } from '../src/wx/stats.js'
 import { collectVoices, formatVoiceReport } from '../src/wx/voice.js'
@@ -1591,28 +1598,31 @@ function collectArg(val: string, prev: string[]): string[] {
 }
 
 function collectSendItemsFromOpts(opts: Record<string, any>, fmt: WxFormat): SendItem[] {
-  const items: SendItem[] = []
-  for (const t of (opts.text || []) as string[]) items.push({ type: 'text', text: String(t) })
-  if (opts.stdin) {
-    const stdinTxt = readFileSync(0, 'utf8').trim()
-    if (stdinTxt) items.push({ type: 'text', text: stdinTxt })
+  try {
+    return collectSendItems({
+      text: (opts.text || []) as string[],
+      textFile: (opts.textFile || []) as string[],
+      stdin: Boolean(opts.stdin),
+      image: (opts.image || []) as string[],
+      file: (opts.file || []) as string[],
+      sticker: (opts.sticker || []) as string[],
+    })
+  } catch (e: any) {
+    failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)
   }
-  for (const p of (opts.image || []) as string[]) items.push({ type: 'image', path: String(p) })
-  for (const p of (opts.file || []) as string[]) items.push({ type: 'file', path: String(p) })
-  for (const p of (opts.sticker || []) as string[]) items.push({ type: 'sticker', path: String(p) })
-  if (items.length === 0) {
-    failAndExit('INVALID_ARGUMENT', '请至少通过 -m/--text、--stdin、--image、--file 或 --sticker 提供一条发送内容', fmt)
-  }
-  return items
 }
 
 function parseDesktopDeliveryOpts(opts: Record<string, any>, fmt: WxFormat): {
   desktopBackend: DesktopBackendMode
   navMode: 'auto' | 'keyboard_first'
+  pacing?: DesktopPacingMode
+  bypassRateLimit: boolean
   submitKey?: 'return' | 'ctrl+return'
   humanGuardMs?: number
   restoreCursor?: boolean
+  restoreFocus?: boolean
   verifyWaitMs: number
+  lockWaitMs?: number
 } {
   const rawBackend = String(opts.backend || 'auto').trim().toLowerCase()
   if (rawBackend !== 'auto' && rawBackend !== 'builtin' && rawBackend !== 'external') {
@@ -1621,6 +1631,14 @@ function parseDesktopDeliveryOpts(opts: Record<string, any>, fmt: WxFormat): {
   const navMode = String(opts.navigation || 'auto').trim().toLowerCase()
   if (navMode !== 'auto' && navMode !== 'keyboard_first') {
     failAndExit('INVALID_ARGUMENT', `--navigation 必须是 auto 或 keyboard_first，收到: ${navMode}`, fmt)
+  }
+  let pacing: DesktopPacingMode | undefined
+  if (opts.pacing !== undefined) {
+    const rawPacing = String(opts.pacing).trim().toLowerCase()
+    if (rawPacing !== 'human' && rawPacing !== 'direct' && rawPacing !== 'fast') {
+      failAndExit('INVALID_ARGUMENT', `--pacing 必须是 human / direct / fast，收到: ${rawPacing}`, fmt)
+    }
+    pacing = rawPacing
   }
   let submitKey: 'return' | 'ctrl+return' | undefined
   if (opts.submitKey !== undefined) {
@@ -1636,13 +1654,20 @@ function parseDesktopDeliveryOpts(opts: Record<string, any>, fmt: WxFormat): {
   const verifyWaitMs = opts.verifyWaitMs !== undefined
     ? parseIntArg(opts.verifyWaitMs, 'verify-wait-ms', 0, 10_000, fmt)
     : 1200
+  const lockWaitMs = opts.lockWaitMs !== undefined
+    ? parseIntArg(opts.lockWaitMs, 'lock-wait-ms', 0, 60_000, fmt)
+    : undefined
   return {
     desktopBackend: rawBackend as DesktopBackendMode,
     navMode: navMode as 'auto' | 'keyboard_first',
+    pacing,
+    bypassRateLimit: Boolean(opts.bypassRateLimit),
     submitKey,
     humanGuardMs,
-    restoreCursor: opts.restoreCursor ? true : undefined,
+    restoreCursor: opts.restoreCursor === false ? false : (opts.restoreCursor ? true : undefined),
+    restoreFocus: opts.restoreFocus === false ? false : (opts.restoreFocus ? true : undefined),
     verifyWaitMs,
+    lockWaitMs,
   }
 }
 
@@ -1718,11 +1743,12 @@ async function pushMarkdownReportViaWebhook(params: {
 
 program
   .command('send <target>')
-  .description('安全发送消息（默认 --dry-run 仅预检草稿，显式加 --execute 才通过企微 Webhook 或桌面桥接发送并回验落库）')
+  .description('安全发送消息（默认 --dry-run 仅预检草稿；企微 auto 优先匹配群机器人 Webhook，其次走低噪顺滑桌面通道）')
   .option('--source <src>', '数据源: wechat | wecom | all')
-  .option('--via <channel>', '发送通道: auto | desktop | webhook', 'auto')
-  .option('-m, --text <msg>', '发送文本正文（可多次指定）', collectArg, [] as string[])
-  .option('--stdin', '从标准输入读取一条文本正文')
+  .option('--via <channel>', '发送通道: auto | webhook | desktop', 'auto')
+  .option('-m, --text <msg>', '发送文本正文（多行请优先用 --text-file 或 --stdin；可多次指定）', collectArg, [] as string[])
+  .option('--text-file <path>', '从 UTF-8 文本文件读取多行正文（推荐，避免 cmd.exe 截断；可多次指定）', collectArg, [] as string[])
+  .option('--stdin', '从标准输入读取多行文本正文（推荐，避免 cmd.exe 截断）')
   .option('--markdown', '仅 Webhook：按 Markdown 卡片格式发送')
   .option('--auto-chunk', '仅 Webhook Markdown：超 4096 字节时自动安全分段推送')
   .option('--image <path>', '发送图片路径（可多次指定）', collectArg, [] as string[])
@@ -1730,19 +1756,27 @@ program
   .option('--sticker <path>', '发送表情包路径（可多次指定，仅 desktop 通道）', collectArg, [] as string[])
   .option('--webhook <urlOrAlias>', '企微群机器人 Webhook URL 或本地别名')
   .option('--webhook-env <envName>', '从环境变量名读取企微 Webhook URL')
+  .option('--personal', '企微：显式要求以个人实名桌面身份发送（跳过 Webhook 自动路由）')
+  .option('--stage-only', '半自动安全模式：仅定位会话并填入草稿，不触发发送，由人工按回车')
   .option('--mention-all', '仅企微 Webhook 文本：@所有人')
   .option('--mentioned <list>', '仅企微 Webhook 文本：@指定成员 userid（逗号分隔）')
   .option('--execute', '显式执行真实发送（省略则仅预检 --dry-run）')
   .option('--backend <mode>', '桌面发送后端: auto（默认内置零依赖）| builtin | external', 'auto')
   .option('--bridge-dir <dir>', '显式指定外部桌面发送桥接器目录（含 cli/agent.cjs）')
   .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
+  .option('--pacing <mode>', '桌面节奏: direct（企微默认低事件）| human（微信默认拟人）| fast')
+  .option('--lock-wait-ms <ms>', '跨进程全局桌面互斥锁最长等待毫秒数 (0-60000)')
+  .option('--bypass-rate-limit', '显式跳过本地桌面频控、平滑间隔与风控冷却门禁（慎用）')
   .option('--submit-key <key>', '桌面通道提交快捷键: return | ctrl+return')
   .option('--human-guard-ms <ms>', '桌面通道操作前键鼠让行保护毫秒数 (0-10000)')
-  .option('--restore-cursor', '桌面通道点击后自动归位鼠标指针')
+  .option('--restore-cursor', '桌面通道完成后归位鼠标指针（普通发送已默认开启）')
+  .option('--no-restore-cursor', '发送完成后不归位鼠标指针')
+  .option('--no-restore-focus', '发送完成后不切回原前台窗口（默认会自动归还）')
   .option('--save-shot <png>', '桌面发送后截图保存到外部安全路径')
   .option('--no-verify-db', '跳过发送后本地聊天数据库回读校验')
   .option('--verify-wait-ms <ms>', '发送后等待本地落盘再回读的毫秒数', '1200')
   .option('--idempotency-key <key>', '自定义幂等防重键（10 分钟冷却）')
+  .option('--confirm-digest <hex>', '绑定 dry-run 输出的确认摘要（12-64 位十六进制前缀，必审目标必传）')
   .option('--allow-duplicate', '允许 10 分钟内重复发送相同内容')
   .option('--allow-git-repo', '显式允许 --save-shot 写入 Git 仓库')
   .option('--format <fmt>', '输出格式: text | json', 'text')
@@ -1751,13 +1785,25 @@ program
     const src = resolveSource(opts.source, fmt)
     const via = String(opts.via || 'auto').trim().toLowerCase()
     if (!['auto', 'desktop', 'webhook'].includes(via)) {
-      failAndExit('INVALID_ARGUMENT', `--via 必须是 auto / desktop / webhook，收到: ${via}`, fmt)
+      failAndExit('INVALID_ARGUMENT', `--via 必须是 auto / webhook / desktop，收到: ${via}`, fmt)
     }
     const items = collectSendItemsFromOpts(opts, fmt)
     const desktopOpts = parseDesktopDeliveryOpts(opts, fmt)
+    const parseMentionedList = (): string[] | undefined => {
+      const list: string[] = opts.mentioned
+        ? String(opts.mentioned).split(',').map((s) => s.trim()).filter(Boolean)
+        : []
+      if (opts.mentionAll && !list.includes('@all')) {
+        list.push('@all')
+      }
+      return list.length > 0 ? list : undefined
+    }
+    const mentionedList = parseMentionedList()
+    const confirmDigest = opts.confirmDigest ? String(opts.confirmDigest).trim() : undefined
 
-    const useWebhook = via === 'webhook' || (via === 'auto' && Boolean(opts.webhook || opts.webhookEnv))
-    if (useWebhook) {
+    const hasExplicitWebhook = Boolean(opts.webhook || opts.webhookEnv)
+    const useExplicitWebhook = via === 'webhook' || (via === 'auto' && hasExplicitWebhook)
+    if (useExplicitWebhook) {
       let wh
       try {
         wh = resolveWebhookTarget(opts.webhook || target, opts.webhookEnv)
@@ -1766,12 +1812,6 @@ program
       }
       if (!wh) {
         failAndExit('INVALID_ARGUMENT', 'Webhook 通道需要提供 --webhook <urlOrAlias> 或 --webhook-env <VAR>', fmt)
-      }
-      const mentionedList: string[] = opts.mentioned
-        ? String(opts.mentioned).split(',').map((s) => s.trim()).filter(Boolean)
-        : []
-      if (opts.mentionAll && !mentionedList.includes('@all')) {
-        mentionedList.push('@all')
       }
       const report = await executeSend({
         channel: 'webhook',
@@ -1784,7 +1824,8 @@ program
         webhookAlias: wh.alias,
         markdown: Boolean(opts.markdown),
         autoChunk: Boolean(opts.autoChunk),
-        mentionedList: mentionedList.length > 0 ? mentionedList : undefined,
+        mentionedList,
+        confirmDigest,
         customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
         allowDuplicate: Boolean(opts.allowDuplicate),
       })
@@ -1793,8 +1834,74 @@ program
       return
     }
 
+    // Webhook-First routing for wecom when via=auto
+    if (src === 'wecom' && via === 'auto' && !opts.personal && !opts.stageOnly) {
+      const matchedWh = findWebhookForChat(target)
+      const earlyDecision = resolveWecomSendRoute({
+        source: 'wecom',
+        via: 'auto',
+        matchedWebhook: matchedWh,
+        items,
+        requirePersonalIdentity: false,
+      })
+      if (earlyDecision.channel === 'webhook' && earlyDecision.webhookUrl) {
+        const report = await executeSend({
+          channel: 'webhook',
+          source: 'wecom',
+          target: earlyDecision.webhookAlias || target,
+          displayName: target,
+          items,
+          execute: Boolean(opts.execute),
+          webhookUrl: earlyDecision.webhookUrl,
+          webhookAlias: earlyDecision.webhookAlias,
+          markdown: Boolean(opts.markdown),
+          autoChunk: Boolean(opts.autoChunk),
+          mentionedList,
+          confirmDigest,
+          customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
+          allowDuplicate: Boolean(opts.allowDuplicate),
+        })
+        console.log(formatSendReport(report, fmt))
+        if (!report.success) process.exit(1)
+        return
+      }
+    }
+
     await ensureConfigured(src, fmt)
     const { source: resolvedSrc, provider, resolved } = await resolveTalkerForSource(target, src, fmt)
+
+    if (resolvedSrc === 'wecom' && via === 'auto' && !opts.personal && !opts.stageOnly) {
+      const matchedWh = findWebhookForChat(resolved.talker, resolved.displayName)
+      const decision = resolveWecomSendRoute({
+        source: 'wecom',
+        via: 'auto',
+        matchedWebhook: matchedWh,
+        items,
+        requirePersonalIdentity: false,
+      })
+      if (decision.channel === 'webhook' && decision.webhookUrl) {
+        const report = await executeSend({
+          channel: 'webhook',
+          source: 'wecom',
+          target: decision.webhookAlias || resolved.displayName,
+          displayName: resolved.displayName,
+          items,
+          execute: Boolean(opts.execute),
+          webhookUrl: decision.webhookUrl,
+          webhookAlias: decision.webhookAlias,
+          markdown: Boolean(opts.markdown),
+          autoChunk: Boolean(opts.autoChunk),
+          mentionedList,
+          confirmDigest,
+          customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
+          allowDuplicate: Boolean(opts.allowDuplicate),
+        })
+        console.log(formatSendReport(report, fmt))
+        if (!report.success) process.exit(1)
+        return
+      }
+    }
+
     const report = await executeSend({
       channel: 'desktop',
       source: resolvedSrc,
@@ -1803,16 +1910,22 @@ program
       provider,
       items,
       execute: Boolean(opts.execute),
+      stageOnly: Boolean(opts.stageOnly),
       bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
       desktopBackend: desktopOpts.desktopBackend,
       navigationMode: desktopOpts.navMode,
+      pacing: desktopOpts.pacing,
+      bypassRateLimit: desktopOpts.bypassRateLimit,
       humanGuardMs: desktopOpts.humanGuardMs,
       restoreCursor: desktopOpts.restoreCursor,
+      restoreFocus: desktopOpts.restoreFocus,
       submitKey: desktopOpts.submitKey,
       saveAfterShot: opts.saveShot ? String(opts.saveShot) : undefined,
       allowGitRepo: Boolean(opts.allowGitRepo),
       verifyDb: opts.verifyDb !== false,
       verifyWaitMs: desktopOpts.verifyWaitMs,
+      lockWaitMs: desktopOpts.lockWaitMs,
+      confirmDigest,
       customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
       allowDuplicate: Boolean(opts.allowDuplicate),
     })
@@ -1828,6 +1941,8 @@ program
   .option('--backend <mode>', '桌面后端: auto（默认内置零依赖）| builtin | external', 'auto')
   .option('--bridge-dir <dir>', '显式指定外部桌面桥接器目录（含 cli/agent.cjs）')
   .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
+  .option('--pacing <mode>', '桌面导航节奏: direct | human | fast')
+  .option('--lock-wait-ms <ms>', '跨进程全局桌面互斥锁最长等待毫秒数 (0-60000)')
   .option('--human-guard-ms <ms>', '桌面操作前键鼠让行保护毫秒数 (0-10000)')
   .option('--restore-cursor', '点击后自动归位鼠标指针')
   .option('--save-shot <png>', '定位后截图保存到外部安全路径')
@@ -1847,8 +1962,10 @@ program
       bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
       desktopBackend: desktopOpts.desktopBackend,
       navigationMode: desktopOpts.navMode,
+      pacing: desktopOpts.pacing,
       humanGuardMs: desktopOpts.humanGuardMs,
       restoreCursor: desktopOpts.restoreCursor,
+      lockWaitMs: desktopOpts.lockWaitMs,
       saveAfterShot: opts.saveShot ? String(opts.saveShot) : undefined,
       allowGitRepo: Boolean(opts.allowGitRepo),
     })
@@ -1862,8 +1979,10 @@ program
   .option('--source <src>', '数据源: wechat | wecom | all')
   .option('-C, --context <number>', '展示最近上下文消息条数 (1-50)', '6')
   .option('--since <expr>', '限定上下文起点，如 24h / 7d / YYYY-MM-DD')
-  .option('-m, --text <msg>', '回复文本正文（可多次指定）', collectArg, [] as string[])
-  .option('--stdin', '从标准输入读取一条回复文本')
+  .option('-m, --text <msg>', '回复文本正文（多行请优先用 --text-file 或 --stdin；可多次指定）', collectArg, [] as string[])
+  .option('--text-file <path>', '从 UTF-8 文本文件读取多行回复（推荐，避免 cmd.exe 截断；可多次指定）', collectArg, [] as string[])
+  .option('--stdin', '从标准输入读取多行回复文本（推荐）')
+  .option('--stage-only', '半自动安全模式：仅定位会话并填入草稿，不触发发送，由人工按回车')
   .option('--image <path>', '发送图片路径（可多次指定）', collectArg, [] as string[])
   .option('--file <path>', '发送文件路径（可多次指定）', collectArg, [] as string[])
   .option('--sticker <path>', '发送表情包路径（可多次指定）', collectArg, [] as string[])
@@ -1871,13 +1990,19 @@ program
   .option('--backend <mode>', '桌面发送后端: auto（默认内置零依赖）| builtin | external', 'auto')
   .option('--bridge-dir <dir>', '显式指定外部桌面发送桥接器目录（含 cli/agent.cjs）')
   .option('--navigation <mode>', '桌面导航策略: auto | keyboard_first', 'auto')
+  .option('--pacing <mode>', '桌面节奏: direct（企微默认低事件）| human（微信默认拟人）| fast')
+  .option('--lock-wait-ms <ms>', '跨进程全局桌面互斥锁最长等待毫秒数 (0-60000)')
+  .option('--bypass-rate-limit', '显式跳过本地桌面频控与风控冷却门禁（慎用）')
   .option('--submit-key <key>', '桌面通道提交快捷键: return | ctrl+return')
   .option('--human-guard-ms <ms>', '桌面通道操作前键鼠让行保护毫秒数 (0-10000)')
-  .option('--restore-cursor', '桌面通道点击后自动归位鼠标指针')
+  .option('--restore-cursor', '桌面通道完成后归位鼠标指针（普通发送已默认开启）')
+  .option('--no-restore-cursor', '发送完成后不归位鼠标指针')
+  .option('--no-restore-focus', '发送完成后不切回原前台窗口（默认会自动归还）')
   .option('--save-shot <png>', '桌面发送后截图保存到外部安全路径')
   .option('--no-verify-db', '跳过发送后本地聊天数据库回读校验')
   .option('--verify-wait-ms <ms>', '发送后等待本地落盘再回读的毫秒数', '1200')
   .option('--idempotency-key <key>', '自定义幂等防重键（10 分钟冷却）')
+  .option('--confirm-digest <hex>', '绑定 dry-run 输出的确认摘要（12-64 位十六进制前缀，必审目标必传）')
   .option('--allow-duplicate', '允许 10 分钟内重复发送相同内容')
   .option('--allow-git-repo', '显式允许 --save-shot 写入 Git 仓库')
   .option('--format <fmt>', '输出格式: text | json', 'text')
@@ -1922,16 +2047,22 @@ program
       provider,
       items,
       execute: Boolean(opts.execute),
+      stageOnly: Boolean(opts.stageOnly),
       bridgeDir: opts.bridgeDir ? String(opts.bridgeDir) : undefined,
       desktopBackend: desktopOpts.desktopBackend,
       navigationMode: desktopOpts.navMode,
+      pacing: desktopOpts.pacing,
+      bypassRateLimit: desktopOpts.bypassRateLimit,
       humanGuardMs: desktopOpts.humanGuardMs,
       restoreCursor: desktopOpts.restoreCursor,
+      restoreFocus: desktopOpts.restoreFocus,
       submitKey: desktopOpts.submitKey,
       saveAfterShot: opts.saveShot ? String(opts.saveShot) : undefined,
       allowGitRepo: Boolean(opts.allowGitRepo),
       verifyDb: opts.verifyDb !== false,
       verifyWaitMs: desktopOpts.verifyWaitMs,
+      lockWaitMs: desktopOpts.lockWaitMs,
+      confirmDigest: opts.confirmDigest ? String(opts.confirmDigest).trim() : undefined,
       customKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined,
       allowDuplicate: Boolean(opts.allowDuplicate),
     })
@@ -1969,8 +2100,9 @@ program
 
 program
   .command('send-log')
-  .description('只读查询近期发送台账与投递四态（verified / executed_unverified / unknown / not_delivered）')
+  .description('只读查询近期发送台账与投递状态（sending / verified / executed_unverified / unknown / not_delivered）')
   .option('--source <src>', '过滤数据源: wechat | wecom | all')
+  .option('--unresolved', '仅显示未决/进行中的发送记录')
   .option('-n, --limit <number>', '最多展示记录条数 (1-200)', '20')
   .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
   .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
@@ -1979,13 +2111,62 @@ program
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
     const limit = parseIntArg(opts.limit, 'limit', 1, 200, fmt)
-    const entries = readSendLedger({ limit, source: src })
+    const entries = readSendLedger({ limit, source: src, unresolvedOnly: Boolean(opts.unresolved) })
     emitOutput(formatSendLedger(entries, fmt), fmt, opts)
+  })
+
+program
+  .command('send-reconcile [attemptId]')
+  .description('对未决/中断的发送记录执行库回读自动核销、人工凭据闭环或孤儿状态回收')
+  .option('--source <src>', '数据源: wechat | wecom | all')
+  .option('--verify-db', '重新回查本地聊天库，命中预发水位线后升级为 verified')
+  .option('--resolution <type>', '人工核销结论: confirmed_sent | confirmed_not_sent | manual_closed')
+  .option('--evidence <text>', '人工核销依据（必填）')
+  .option('--operator <name>', '人工核销操作人（必填）')
+  .option('--recover-interrupted', '回收已退出的孤儿 sending 条目并收敛为 unknown/unsafe')
+  .option('--format <fmt>', '输出格式: text | json', 'text')
+  .action(async (attemptId: string | undefined, opts) => {
+    const fmt = safeParseFormat(opts.format)
+    const src = resolveSource(opts.source, fmt)
+    if (opts.recoverInterrupted) {
+      const rec = reconcileInterruptedSends()
+      if (fmt === 'json') {
+        console.log(JSON.stringify({ success: true, ...rec }, null, 2))
+      } else {
+        console.log(`已回收 ${rec.recoveredCount} 条中断 sending 记录${rec.recoveredAttemptIds.length ? `: ${rec.recoveredAttemptIds.join(', ')}` : ''}`)
+      }
+      if (!attemptId) return
+    }
+    if (!attemptId) {
+      failAndExit('INVALID_ARGUMENT', '请指定 attemptId（可用 wx send-log --unresolved 查看），或仅传 --recover-interrupted', fmt)
+    }
+    let provider: ChatDataProvider | undefined
+    if (opts.verifyDb) {
+      const entry = readSendLedger({ limit: 200, source: src }).find((e) => e.attemptId === attemptId)
+      const targetSrc = entry?.source || (src === 'all' ? 'wechat' : src)
+      await ensureConfigured(targetSrc, fmt)
+      provider = targetSrc === 'wecom' ? wecomService : chatService
+    }
+    const res = await reconcileSendAttempt({
+      attemptId,
+      verifyDb: Boolean(opts.verifyDb),
+      provider,
+      resolution: opts.resolution ? (String(opts.resolution).trim() as Exclude<SendResolutionType, 'db_verified'>) : undefined,
+      evidence: opts.evidence ? String(opts.evidence) : undefined,
+      operator: opts.operator ? String(opts.operator) : undefined,
+    })
+    if (fmt === 'json') {
+      console.log(JSON.stringify(res, null, 2))
+    } else {
+      console.log(res.ok ? `reconcile [OK]: ${res.message}` : `reconcile [FAILED] (${res.code || 'ERR'}): ${res.message}`)
+    }
+    if (!res.ok) process.exit(1)
   })
 
 program
   .command('webhook <action> [alias] [url]')
   .description('管理本地企微群机器人 Webhook 别名（list | add | remove，自动脱敏 key）')
+  .option('--chat <groupName>', '仅 add：绑定对应的企微群名称，使 wecom send auto 优先路由至该 Webhook')
   .option('--format <fmt>', '输出格式: text | json', 'text')
   .action((action: string, alias: string | undefined, url: string | undefined, opts) => {
     const fmt = safeParseFormat(opts.format)
@@ -1995,6 +2176,7 @@ program
       const entries = Object.entries(cfg.webhooks).map(([name, rec]) => ({
         alias: name,
         maskedUrl: maskWebhookUrl(rec.url),
+        ...(rec.chatName ? { chatName: rec.chatName } : {}),
         updatedAt: rec.updatedAt,
       }))
       if (fmt === 'json' || fmt === 'jsonl') {
@@ -2002,22 +2184,22 @@ program
         return
       }
       if (entries.length === 0) {
-        console.log('暂无本地 Webhook 别名（可用 wecom webhook add <别名> "<企微WebhookURL>" 添加）')
+        console.log('暂无本地 Webhook 别名（可用 wecom webhook add <别名> "<企微WebhookURL>" --chat "<群名>" 添加）')
         return
       }
-      console.log(entries.map((e, i) => `${i + 1}. ${e.alias} -> ${e.maskedUrl} (${e.updatedAt})`).join('\n'))
+      console.log(entries.map((e, i) => `${i + 1}. ${e.alias}${e.chatName ? ` [chat=${e.chatName}]` : ''} -> ${e.maskedUrl} (${e.updatedAt})`).join('\n'))
       return
     }
     if (act === 'add') {
       if (!alias || !url) {
-        failAndExit('INVALID_ARGUMENT', '用法: webhook add <alias> "<https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...>"', fmt)
+        failAndExit('INVALID_ARGUMENT', '用法: webhook add <alias> "<https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...>" [--chat "<群名>"]', fmt)
       }
       try {
-        const res = addWebhookAlias(alias, url)
+        const res = addWebhookAlias(alias, url, { chatName: opts.chat ? String(opts.chat) : undefined })
         if (fmt === 'json' || fmt === 'jsonl') {
           console.log(JSON.stringify({ success: true, ...res }, null, 2))
         } else {
-          console.log(`已保存 Webhook 别名: ${res.alias} -> ${res.maskedUrl}`)
+          console.log(`已保存 Webhook 别名: ${res.alias}${res.chatName ? ` [chat=${res.chatName}]` : ''} -> ${res.maskedUrl}`)
         }
       } catch (e: any) {
         failAndExit('INVALID_ARGUMENT', String(e?.message || e), fmt)

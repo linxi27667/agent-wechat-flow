@@ -1,23 +1,72 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { resolvePackageRoot } from '../utils/packageRoot.js'
 import { wecomService } from '../wecom/service.js'
+import { acquireDesktopLock, DEFAULT_LOCK_STALE_MS } from './desktopLock.js'
 import { compactText, type WxFormat } from './format.js'
-import { findDotNetCsc, nativeOpenOrSendChat } from './nativeDesktop.js'
+import { inspectOutboundFile, verifyFileIntegrity, type InspectedOutboundFile } from './mediaValidate.js'
+import { defaultPacingForSource, findDotNetCsc, nativeOpenOrSendChat, type DesktopPacingMode } from './nativeDesktop.js'
 import type { ChatDataProvider } from './provider.js'
 import { assertSafeOutputPath } from './safety.js'
+import {
+  acquireStateLock,
+  checkMandatoryConfirmPolicy,
+  getProcessStartApproxMs,
+  isProcessAlive,
+  readJsonSafe,
+  writeJsonAtomicSync,
+} from './sendStore.js'
 
 export type DesktopBackendMode = 'auto' | 'builtin' | 'external'
 
 export type SendDeliveryState =
   | 'dry_run'
+  | 'sending'
   | 'verified'
   | 'executed_unverified'
   | 'not_delivered'
   | 'unknown'
+
+export type SendDeliverySemantics =
+  | 'local_db_verified'
+  | 'webhook_api_accepted'
+  | 'desktop_ui_submitted'
+  | 'staged_draft'
+  | 'dry_run'
+  | 'not_delivered'
+
+export type SendItemStatus =
+  | 'verified'
+  | 'executed_unverified'
+  | 'pending_verify'
+  | 'not_attempted'
+  | 'failed'
+
+export interface SendItemResult {
+  index: number
+  type: SendItem['type']
+  label: string
+  sha256?: string
+  status: SendItemStatus
+  messageId?: string
+  detail?: string
+}
+
+export type SendResolutionType =
+  | 'db_verified'
+  | 'confirmed_sent'
+  | 'confirmed_not_sent'
+  | 'manual_closed'
+
+export interface DbReadbackWatermark {
+  capturedAtSec: number
+  maxLocalId: number
+  maxSelfCreateTime: number
+  knownSelfKeys: string[]
+}
 
 export type SendRetrySafety = 'safe' | 'unsafe' | 'not_needed'
 
@@ -25,6 +74,106 @@ export interface SendItem {
   type: 'text' | 'image' | 'file' | 'sticker'
   text?: string
   path?: string
+}
+
+export const DEFAULT_DESKTOP_RATE_LIMIT = { perMinute: 5, perHour: 25, perDay: 120 } as const
+export const DESKTOP_RATE_LIMITS: Record<'wechat' | 'wecom', { perMinute: number; perHour: number; perDay: number }> = {
+  wechat: { perMinute: 5, perHour: 25, perDay: 120 },
+  wecom: { perMinute: 3, perHour: 18, perDay: 60 },
+}
+export const MIN_DESKTOP_INTERVAL_SEC: Record<'wechat' | 'wecom', number> = {
+  wechat: 1,
+  wecom: 4,
+}
+export const DEFAULT_RISK_COOLDOWN_SEC = 1800
+export const DEFAULT_RISK_COOLDOWN_BY_SOURCE: Record<'wechat' | 'wecom', number> = {
+  wechat: 1800,
+  wecom: 3600,
+}
+export const FAILURE_STREAK_POLICIES: Record<'wechat' | 'wecom', { maxFailures: number; windowSec: number; cooldownSec: number }> = {
+  wechat: { maxFailures: 4, windowSec: 600, cooldownSec: 300 },
+  wecom: { maxFailures: 3, windowSec: 600, cooldownSec: 300 },
+}
+
+export function buildWecomDesktopHint(): string {
+  return '纯内部群通知可选配群机器人 Webhook（wecom webhook add <别名> "<URL>" --chat "<群名>"）；敏感内容可加 --stage-only 填入草稿后人工回车确认'
+}
+
+export type WecomRouteDecision =
+  | {
+      channel: 'webhook'
+      reason: 'explicit_webhook' | 'matched_webhook_alias'
+      webhookAlias?: string
+      webhookUrl?: string
+      officialChannelHint?: string
+    }
+  | {
+      channel: 'desktop'
+      reason: 'explicit_desktop' | 'personal_identity_required' | 'no_webhook_match'
+      officialChannelHint?: string
+    }
+
+export function resolveWecomSendRoute(input: {
+  source: 'wechat' | 'wecom'
+  via: 'auto' | 'desktop' | 'webhook'
+  hasExplicitWebhook?: boolean
+  matchedWebhook?: { alias: string; url: string; maskedUrl: string } | null
+  items: SendItem[]
+  requirePersonalIdentity?: boolean
+}): WecomRouteDecision {
+  if (input.hasExplicitWebhook || input.via === 'webhook') {
+    return { channel: 'webhook', reason: 'explicit_webhook' }
+  }
+  if (input.source !== 'wecom') {
+    return { channel: 'desktop', reason: 'explicit_desktop' }
+  }
+  const hint = buildWecomDesktopHint()
+  if (input.via === 'desktop') {
+    return { channel: 'desktop', reason: 'explicit_desktop', officialChannelHint: hint }
+  }
+  if (input.requirePersonalIdentity) {
+    return { channel: 'desktop', reason: 'personal_identity_required', officialChannelHint: hint }
+  }
+  const hasUnsupportedForWebhook = input.items.some((it) => it.type === 'file' || it.type === 'sticker')
+  if (input.matchedWebhook && !hasUnsupportedForWebhook) {
+    return {
+      channel: 'webhook',
+      reason: 'matched_webhook_alias',
+      webhookAlias: input.matchedWebhook.alias,
+      webhookUrl: input.matchedWebhook.url,
+    }
+  }
+  return { channel: 'desktop', reason: 'no_webhook_match', officialChannelHint: hint }
+}
+
+export interface DesktopRateWindowStatus {
+  allowed: boolean
+  minuteCount: number
+  minuteMax: number
+  hourCount: number
+  hourMax: number
+  dayCount: number
+  dayMax: number
+  reason?: string
+  retryAfterSec?: number
+}
+
+export interface RiskCooldownRecord {
+  untilSec: number
+  reason: string
+  recordedAt: string
+}
+
+interface FailureStreakRecord {
+  count: number
+  lastAtSec: number
+  lastCode?: string
+}
+
+interface RiskCooldownFile {
+  version: 1
+  sources: Partial<Record<'wechat' | 'wecom', RiskCooldownRecord>>
+  failureStreaks?: Partial<Record<'wechat' | 'wecom', FailureStreakRecord>>
 }
 
 export interface SendReport {
@@ -35,20 +184,33 @@ export interface SendReport {
   target: string
   displayName: string
   delivery: SendDeliveryState
+  deliverySemantics?: SendDeliverySemantics
   retry: SendRetrySafety
   dbVerified: boolean
   itemCount: number
   dedupeKey: string
+  attemptId?: string
+  confirmDigest?: string
+  itemResults?: SendItemResult[]
+  mandatoryConfirm?: boolean
+  mandatoryConfirmReason?: string
+  unresolvedAttemptId?: string
+  staged?: boolean
+  code?: string
   bridgeDir?: string
   afterShot?: string
   webhookAlias?: string
+  pacing?: DesktopPacingMode
+  rateWindow?: { minuteCount: number; minuteMax: number; hourCount: number; hourMax: number; dayCount?: number; dayMax?: number }
+  officialChannelHint?: string
+  filteredWindowCount?: number
   detail?: string
   error?: string
 }
 
 export interface WebhookConfig {
   version: 1
-  webhooks: Record<string, { url: string; updatedAt: string }>
+  webhooks: Record<string, { url: string; updatedAt: string; chatName?: string }>
 }
 
 export interface SendLedgerEntry {
@@ -60,6 +222,20 @@ export interface SendLedgerEntry {
   itemCount: number
   delivery: SendDeliveryState
   retry: SendRetrySafety
+  attemptId?: string
+  target?: string
+  confirmDigest?: string
+  ownerPid?: number
+  ownerStartedAtMs?: number
+  deliverySemantics?: SendDeliverySemantics
+  itemResults?: SendItemResult[]
+  watermark?: DbReadbackWatermark
+  textProbes?: string[]
+  detail?: string
+  resolution?: SendResolutionType
+  resolvedAt?: number
+  resolvedBy?: string
+  resolutionEvidence?: string
 }
 
 interface SendLedgerFile {
@@ -81,6 +257,247 @@ function sendLedgerPath(): string {
   return join(base, 'agent-wechat-flow', 'send-ledger.json')
 }
 
+function sendLedgerLockPath(): string {
+  return `${sendLedgerPath()}.lock`
+}
+
+function riskCooldownPath(): string {
+  const base = process.env.LOCALAPPDATA || homedir()
+  return join(base, 'agent-wechat-flow', 'risk-cooldown.json')
+}
+
+function validateRiskCooldownFile(raw: unknown): RiskCooldownFile | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Partial<RiskCooldownFile>
+  if (r.version !== 1 || !r.sources || typeof r.sources !== 'object' || Array.isArray(r.sources)) return null
+  return {
+    version: 1,
+    sources: r.sources,
+    failureStreaks: r.failureStreaks && typeof r.failureStreaks === 'object' && !Array.isArray(r.failureStreaks)
+      ? r.failureStreaks
+      : {},
+  }
+}
+
+function loadRiskCooldownFile(): RiskCooldownFile {
+  return readJsonSafe(riskCooldownPath(), validateRiskCooldownFile, { version: 1, sources: {}, failureStreaks: {} }).data
+}
+
+function saveRiskCooldownFile(data: RiskCooldownFile): void {
+  writeJsonAtomicSync(riskCooldownPath(), data)
+}
+
+export function recordRiskCooldown(
+  source: 'wechat' | 'wecom',
+  reason: string,
+  cooldownSec?: number,
+  nowSec = Math.floor(Date.now() / 1000),
+): RiskCooldownRecord {
+  const data = loadRiskCooldownFile()
+  const dur = cooldownSec ?? DEFAULT_RISK_COOLDOWN_BY_SOURCE[source]
+  const rec: RiskCooldownRecord = {
+    untilSec: nowSec + Math.max(1, Math.floor(dur)),
+    reason: String(reason || 'risk control detected').slice(0, 200),
+    recordedAt: new Date(nowSec * 1000).toISOString(),
+  }
+  data.sources[source] = rec
+  try {
+    saveRiskCooldownFile(data)
+  } catch {
+    // non-fatal persistence failure
+  }
+  return rec
+}
+
+export function recordDesktopFailureStreak(
+  source: 'wechat' | 'wecom',
+  code: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): { count: number; triggeredCooldown: boolean; cooldownSec?: number } {
+  const policy = FAILURE_STREAK_POLICIES[source]
+  const data = loadRiskCooldownFile()
+  if (!data.failureStreaks) data.failureStreaks = {}
+  const prev = data.failureStreaks[source]
+  const withinWindow = prev && nowSec - prev.lastAtSec <= policy.windowSec
+  const nextCount = withinWindow ? prev.count + 1 : 1
+  data.failureStreaks[source] = { count: nextCount, lastAtSec: nowSec, lastCode: code }
+
+  let triggeredCooldown = false
+  if (nextCount >= policy.maxFailures) {
+    triggeredCooldown = true
+    data.sources[source] = {
+      untilSec: nowSec + policy.cooldownSec,
+      reason: `连续 ${nextCount} 次桌面导航/抢焦失败 (${code})，自动保护冷却 ${policy.cooldownSec}s`,
+      recordedAt: new Date(nowSec * 1000).toISOString(),
+    }
+    data.failureStreaks[source] = { count: 0, lastAtSec: nowSec, lastCode: code }
+  }
+  try {
+    saveRiskCooldownFile(data)
+  } catch {
+    // non-fatal
+  }
+  return { count: nextCount, triggeredCooldown, ...(triggeredCooldown ? { cooldownSec: policy.cooldownSec } : {}) }
+}
+
+export function resetDesktopFailureStreak(source: 'wechat' | 'wecom'): void {
+  const data = loadRiskCooldownFile()
+  if (!data.failureStreaks || !data.failureStreaks[source]) return
+  delete data.failureStreaks[source]
+  try {
+    saveRiskCooldownFile(data)
+  } catch {
+    // non-fatal
+  }
+}
+
+export function checkRiskCooldown(
+  source: 'wechat' | 'wecom',
+  nowSec = Math.floor(Date.now() / 1000),
+): { active: boolean; remainingSec: number; reason?: string; untilSec?: number } {
+  const data = loadRiskCooldownFile()
+  const rec = data.sources[source]
+  if (!rec || typeof rec.untilSec !== 'number') {
+    return { active: false, remainingSec: 0 }
+  }
+  const rem = rec.untilSec - nowSec
+  if (rem <= 0) {
+    return { active: false, remainingSec: 0 }
+  }
+  return {
+    active: true,
+    remainingSec: rem,
+    reason: rec.reason,
+    untilSec: rec.untilSec,
+  }
+}
+
+export function clearRiskCooldown(source?: 'wechat' | 'wecom'): void {
+  const data = loadRiskCooldownFile()
+  if (!source) {
+    data.sources = {}
+    data.failureStreaks = {}
+  } else {
+    delete data.sources[source]
+    if (data.failureStreaks) delete data.failureStreaks[source]
+  }
+  try {
+    saveRiskCooldownFile(data)
+  } catch {
+    // non-fatal
+  }
+}
+
+export function checkDesktopRateLimit(
+  source: 'wechat' | 'wecom',
+  opts: { perMinute?: number; perHour?: number; perDay?: number; nowSec?: number } = {},
+): DesktopRateWindowStatus {
+  const defaults = DESKTOP_RATE_LIMITS[source]
+  const minuteMax = Math.max(1, Math.floor(opts.perMinute ?? defaults.perMinute))
+  const hourMax = Math.max(minuteMax, Math.floor(opts.perHour ?? defaults.perHour))
+  const dayMax = Math.max(hourMax, Math.floor(opts.perDay ?? defaults.perDay))
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000)
+  const minCutoff = nowSec - 60
+  const hourCutoff = nowSec - 3600
+  const dayCutoff = nowSec - 86400
+
+  const ledger = loadSendLedger()
+  const dayEntries = ledger.entries.filter(
+    (e) =>
+      e.channel === 'desktop' &&
+      e.source === source &&
+      e.delivery !== 'dry_run' &&
+      e.delivery !== 'not_delivered' &&
+      e.ts >= dayCutoff &&
+      e.ts <= nowSec + 5,
+  )
+  const hourEntries = dayEntries.filter((e) => e.ts >= hourCutoff)
+  const minEntries = hourEntries.filter((e) => e.ts >= minCutoff)
+  const minuteCount = minEntries.length
+  const hourCount = hourEntries.length
+  const dayCount = dayEntries.length
+
+  if (minuteCount >= minuteMax) {
+    const oldest = Math.min(...minEntries.map((e) => e.ts))
+    const retryAfterSec = Math.max(1, oldest + 60 - nowSec)
+    return {
+      allowed: false,
+      minuteCount,
+      minuteMax,
+      hourCount,
+      hourMax,
+      dayCount,
+      dayMax,
+      reason: `触发 ${source} 桌面分钟频控上限（${minuteCount}/${minuteMax} 条/分钟），请约 ${retryAfterSec} 秒后再试`,
+      retryAfterSec,
+    }
+  }
+  if (hourCount >= hourMax) {
+    const oldest = Math.min(...hourEntries.map((e) => e.ts))
+    const retryAfterSec = Math.max(1, oldest + 3600 - nowSec)
+    return {
+      allowed: false,
+      minuteCount,
+      minuteMax,
+      hourCount,
+      hourMax,
+      dayCount,
+      dayMax,
+      reason: `触发 ${source} 桌面小时频控上限（${hourCount}/${hourMax} 条/小时），请约 ${retryAfterSec} 秒后再试`,
+      retryAfterSec,
+    }
+  }
+  if (dayCount >= dayMax) {
+    const oldest = Math.min(...dayEntries.map((e) => e.ts))
+    const retryAfterSec = Math.max(1, oldest + 86400 - nowSec)
+    return {
+      allowed: false,
+      minuteCount,
+      minuteMax,
+      hourCount,
+      hourMax,
+      dayCount,
+      dayMax,
+      reason: `触发 ${source} 桌面单日频控上限（${dayCount}/${dayMax} 条/24h），请改用群机器人 Webhook 或等待配额恢复`,
+      retryAfterSec,
+    }
+  }
+  return {
+    allowed: true,
+    minuteCount,
+    minuteMax,
+    hourCount,
+    hourMax,
+    dayCount,
+    dayMax,
+  }
+}
+
+export function computeDesktopSpacingWaitMs(
+  source: 'wechat' | 'wecom',
+  opts: { minIntervalSec?: number; nowMs?: number; jitterMs?: number } = {},
+): number {
+  const minIntervalSec = Math.max(0, opts.minIntervalSec ?? MIN_DESKTOP_INTERVAL_SEC[source])
+  if (minIntervalSec <= 0) return 0
+  const nowMs = opts.nowMs ?? Date.now()
+  const ledger = loadSendLedger()
+  const last = [...ledger.entries]
+    .reverse()
+    .find(
+      (e) =>
+        e.channel === 'desktop' &&
+        e.source === source &&
+        e.delivery !== 'dry_run' &&
+        e.delivery !== 'not_delivered',
+    )
+  if (!last || typeof last.ts !== 'number') return 0
+  const elapsedMs = nowMs - last.ts * 1000
+  const requiredMs = minIntervalSec * 1000
+  if (elapsedMs < 0 || elapsedMs >= requiredMs) return 0
+  const extraJitter = opts.jitterMs !== undefined ? Math.max(0, Math.round(opts.jitterMs)) : Math.round(200 + Math.random() * 300)
+  return Math.max(0, Math.ceil(requiredMs - elapsedMs) + extraJitter)
+}
+
 export function maskWebhookUrl(rawUrl: string): string {
   return String(rawUrl || '').replace(/(key=)([^&\s]+)/gi, (_, p1: string, keyVal: string) => {
     const tail = keyVal.length > 4 ? keyVal.slice(-4) : '****'
@@ -88,24 +505,19 @@ export function maskWebhookUrl(rawUrl: string): string {
   })
 }
 
+function validateWebhookConfig(raw: unknown): WebhookConfig | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Partial<WebhookConfig>
+  if (r.version !== 1 || !r.webhooks || typeof r.webhooks !== 'object' || Array.isArray(r.webhooks)) return null
+  return { version: 1, webhooks: r.webhooks }
+}
+
 export function loadWebhookAliases(): WebhookConfig {
-  const p = webhookStorePath()
-  if (!existsSync(p)) return { version: 1, webhooks: {} }
-  try {
-    const raw = JSON.parse(readFileSync(p, 'utf8')) as Partial<WebhookConfig>
-    if (raw && raw.version === 1 && raw.webhooks && typeof raw.webhooks === 'object') {
-      return { version: 1, webhooks: raw.webhooks }
-    }
-  } catch {
-    // ignore malformed json
-  }
-  return { version: 1, webhooks: {} }
+  return readJsonSafe(webhookStorePath(), validateWebhookConfig, { version: 1, webhooks: {} }).data
 }
 
 function saveWebhookAliases(cfg: WebhookConfig): void {
-  const dir = defaultConfigDir()
-  mkdirSync(dir, { recursive: true })
-  writeFileSync(webhookStorePath(), JSON.stringify(cfg, null, 2), 'utf8')
+  writeJsonAtomicSync(webhookStorePath(), cfg)
 }
 
 export function isValidWebhookUrl(rawUrl: string, allowLocalHttp = false): boolean {
@@ -127,8 +539,8 @@ export function isValidWebhookUrl(rawUrl: string, allowLocalHttp = false): boole
 export function addWebhookAlias(
   alias: string,
   url: string,
-  opts: { allowLocalHttp?: boolean } = {},
-): { alias: string; maskedUrl: string } {
+  opts: { allowLocalHttp?: boolean; chatName?: string } = {},
+): { alias: string; maskedUrl: string; chatName?: string } {
   const name = alias.trim()
   if (!name || /[\s/\\:*?"<>|]/.test(name)) {
     throw new Error('Webhook 别名不能为空且不能包含空格或路径符号')
@@ -137,10 +549,34 @@ export function addWebhookAlias(
   if (!isValidWebhookUrl(cleanUrl, opts.allowLocalHttp)) {
     throw new Error('Webhook URL 必须是包含 key 的企微地址: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...')
   }
+  const chatName = opts.chatName?.trim() || undefined
   const cfg = loadWebhookAliases()
-  cfg.webhooks[name] = { url: cleanUrl, updatedAt: new Date().toISOString() }
+  cfg.webhooks[name] = {
+    url: cleanUrl,
+    updatedAt: new Date().toISOString(),
+    ...(chatName ? { chatName } : {}),
+  }
   saveWebhookAliases(cfg)
-  return { alias: name, maskedUrl: maskWebhookUrl(cleanUrl) }
+  return { alias: name, maskedUrl: maskWebhookUrl(cleanUrl), ...(chatName ? { chatName } : {}) }
+}
+
+export function findWebhookForChat(
+  target: string,
+  displayName?: string,
+): { alias: string; url: string; maskedUrl: string; chatName?: string } | null {
+  const cfg = loadWebhookAliases()
+  const probes = [target, displayName].map((s) => String(s || '').trim()).filter(Boolean)
+  if (probes.length === 0) return null
+  for (const [alias, rec] of Object.entries(cfg.webhooks)) {
+    if (!rec?.url) continue
+    if (probes.includes(alias)) {
+      return { alias, url: rec.url, maskedUrl: maskWebhookUrl(rec.url), ...(rec.chatName ? { chatName: rec.chatName } : {}) }
+    }
+    if (rec.chatName && probes.includes(rec.chatName.trim())) {
+      return { alias, url: rec.url, maskedUrl: maskWebhookUrl(rec.url), chatName: rec.chatName }
+    }
+  }
+  return null
 }
 
 export function removeWebhookAlias(alias: string): boolean {
@@ -183,6 +619,65 @@ export function resolveWebhookTarget(
   return { url: hit.url, maskedUrl: maskWebhookUrl(hit.url), alias: val }
 }
 
+function makeAttemptId(): string {
+  return `att-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`
+}
+
+function itemLabel(item: SendItem): string {
+  if (item.type === 'text') {
+    return (item.text || '').replace(/\s+/g, ' ').trim().slice(0, 32)
+  }
+  return basename(item.path || item.type)
+}
+
+function isUnresolvedEntry(entry: SendLedgerEntry): boolean {
+  if (entry.delivery === 'sending') return true
+  if ((entry.delivery === 'unknown' || entry.delivery === 'executed_unverified') && !entry.resolution) {
+    return true
+  }
+  return false
+}
+
+function pruneLedgerEntries(entries: SendLedgerEntry[], nowSec = Math.floor(Date.now() / 1000)): SendLedgerEntry[] {
+  const dayCutoff = nowSec - 86400
+  const unresolved: SendLedgerEntry[] = []
+  const resolved: SendLedgerEntry[] = []
+  for (const e of entries) {
+    if (isUnresolvedEntry(e)) unresolved.push(e)
+    else resolved.push(e)
+  }
+  const keepMinResolved = 500
+  const tailStart = Math.max(0, resolved.length - keepMinResolved)
+  const keptResolved = resolved.filter((e, idx) => idx >= tailStart || e.ts >= dayCutoff)
+  const combined = [...unresolved, ...keptResolved]
+  combined.sort((a, b) => a.ts - b.ts)
+  return combined
+}
+
+function validateSendLedgerFile(raw: unknown): SendLedgerFile | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Partial<SendLedgerFile>
+  if (r.version !== 1 || !Array.isArray(r.entries)) return null
+  return { version: 1, entries: r.entries }
+}
+
+function loadSendLedgerWithStatus(): { ledger: SendLedgerFile; status: 'ok' | 'missing' | 'corrupted'; backupPath?: string } {
+  const res = readJsonSafe(sendLedgerPath(), validateSendLedgerFile, { version: 1, entries: [] })
+  return { ledger: res.data, status: res.status, ...(res.backupPath ? { backupPath: res.backupPath } : {}) }
+}
+
+function loadSendLedger(): SendLedgerFile {
+  return loadSendLedgerWithStatus().ledger
+}
+
+function saveSendLedger(ledger: SendLedgerFile, nowSec = Math.floor(Date.now() / 1000)): void {
+  const next: SendLedgerFile = {
+    version: 1,
+    entries: pruneLedgerEntries(ledger.entries, nowSec),
+  }
+  writeJsonAtomicSync(sendLedgerPath(), next)
+}
+
 export function computeSendDedupeKey(input: {
   channel: 'desktop' | 'webhook'
   source: 'wechat' | 'wecom'
@@ -193,72 +688,331 @@ export function computeSendDedupeKey(input: {
   if (input.customKey?.trim()) {
     return createHash('sha256').update(input.customKey.trim()).digest('hex').slice(0, 16)
   }
-  const normItems = input.items.map((it) => `${it.type}:${it.text || ''}:${it.path ? resolve(it.path) : ''}`).join('|')
+  const normItems = input.items
+    .map((it) => {
+      if (it.type === 'text') return `text:${it.text || ''}:`
+      const abs = it.path ? resolve(it.path) : ''
+      if (abs && existsSync(abs)) {
+        try {
+          const sha = createHash('sha256').update(readFileSync(abs)).digest('hex')
+          return `${it.type}:sha256=${sha}:`
+        } catch {
+          // fallback to path below
+        }
+      }
+      return `${it.type}::${abs}`
+    })
+    .join('|')
   return createHash('sha256')
     .update(`${input.channel}|${input.source}|${input.target}|${normItems}`)
     .digest('hex')
     .slice(0, 16)
 }
 
-function loadSendLedger(): SendLedgerFile {
-  const p = sendLedgerPath()
-  if (!existsSync(p)) return { version: 1, entries: [] }
-  try {
-    const raw = JSON.parse(readFileSync(p, 'utf8')) as Partial<SendLedgerFile>
-    if (raw && raw.version === 1 && Array.isArray(raw.entries)) {
-      return { version: 1, entries: raw.entries }
-    }
-  } catch {
-    // ignore corrupted ledger
+export function computeConfirmDigest(input: {
+  channel: 'desktop' | 'webhook'
+  source: 'wechat' | 'wecom'
+  target: string
+  displayName: string
+  items: SendItem[]
+  inspectedFiles?: Map<number, InspectedOutboundFile>
+  markdown?: boolean
+  autoChunk?: boolean
+  mentionedList?: string[]
+  stageOnly?: boolean
+}): string {
+  const canonical = {
+    version: 1,
+    channel: input.channel,
+    source: input.source,
+    target: input.target,
+    displayName: input.displayName,
+    markdown: Boolean(input.markdown),
+    autoChunk: Boolean(input.autoChunk),
+    mentionedList: [...(input.mentionedList || [])].sort(),
+    stageOnly: Boolean(input.stageOnly),
+    items: input.items.map((it, idx) => {
+      if (it.type === 'text') {
+        const textSha256 = createHash('sha256').update(String(it.text || ''), 'utf8').digest('hex')
+        return { index: idx, type: 'text', textSha256 }
+      }
+      const insp = input.inspectedFiles?.get(idx)
+      if (insp) {
+        return { index: idx, type: it.type, fileSha256: insp.sha256, sizeBytes: insp.sizeBytes }
+      }
+      const abs = it.path ? resolve(it.path) : ''
+      const fileSha256 = abs && existsSync(abs)
+        ? createHash('sha256').update(readFileSync(abs)).digest('hex')
+        : ''
+      return { index: idx, type: it.type, fileSha256, sizeBytes: 0 }
+    }),
   }
-  return { version: 1, entries: [] }
+  return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex')
+}
+
+export const INTERRUPTED_SEND_STALE_SEC = 300
+
+/**
+ * Reconcile orphan `sending` entries whose owner PID has died or exceeded the stale threshold.
+ */
+export function reconcileInterruptedSends(nowSec = Math.floor(Date.now() / 1000)): {
+  recoveredCount: number
+  recoveredAttemptIds: string[]
+} {
+  const { ledger } = loadSendLedgerWithStatus()
+  let changed = false
+  const recoveredAttemptIds: string[] = []
+  for (const e of ledger.entries) {
+    if (e.delivery !== 'sending') continue
+    const pid = e.ownerPid
+    const isSelf = typeof pid === 'number' && pid === process.pid
+    if (isSelf) continue
+    const pidDead = typeof pid === 'number' && pid > 0 && !isProcessAlive(pid)
+    const timedOut = nowSec - e.ts > INTERRUPTED_SEND_STALE_SEC
+    if (pidDead || timedOut) {
+      e.delivery = 'unknown'
+      e.retry = 'unsafe'
+      e.detail = 'process_interrupted_pending_verify'
+      if (Array.isArray(e.itemResults)) {
+        e.itemResults = e.itemResults.map((it) =>
+          it.status === 'executed_unverified' || it.status === 'verified' ? it : { ...it, status: 'pending_verify' },
+        )
+      }
+      changed = true
+      if (e.attemptId) recoveredAttemptIds.push(e.attemptId)
+    }
+  }
+  if (changed) {
+    try {
+      saveSendLedger(ledger, nowSec)
+    } catch {
+      // non-fatal during read recovery
+    }
+  }
+  return { recoveredCount: recoveredAttemptIds.length, recoveredAttemptIds }
 }
 
 export function checkDuplicateSend(
   dedupeKey: string,
   cooldownSec = 600,
   nowSec = Math.floor(Date.now() / 1000),
-): { duplicate: boolean; lastTs?: number; lastDelivery?: SendDeliveryState } {
+): {
+  duplicate: boolean
+  reason?: 'inflight' | 'unresolved' | 'recent_sent'
+  attemptId?: string
+  lastTs?: number
+  lastDelivery?: SendDeliveryState
+} {
+  reconcileInterruptedSends(nowSec)
   const ledger = loadSendLedger()
+  const rev = [...ledger.entries].reverse()
+
+  const inflight = rev.find((e) => e.dedupeKey === dedupeKey && e.delivery === 'sending')
+  if (inflight) {
+    return {
+      duplicate: true,
+      reason: 'inflight',
+      attemptId: inflight.attemptId,
+      lastTs: inflight.ts,
+      lastDelivery: inflight.delivery,
+    }
+  }
+
+  const unresolved = rev.find(
+    (e) =>
+      e.dedupeKey === dedupeKey &&
+      (e.delivery === 'unknown' || e.delivery === 'executed_unverified') &&
+      !e.resolution,
+  )
+  if (unresolved) {
+    return {
+      duplicate: true,
+      reason: 'unresolved',
+      attemptId: unresolved.attemptId,
+      lastTs: unresolved.ts,
+      lastDelivery: unresolved.delivery,
+    }
+  }
+
   const cutoff = nowSec - Math.max(0, cooldownSec)
-  const hit = [...ledger.entries]
-    .reverse()
-    .find(
-      (e) =>
-        e.dedupeKey === dedupeKey &&
-        e.ts >= cutoff &&
-        e.delivery !== 'not_delivered' &&
-        e.delivery !== 'dry_run',
-    )
-  if (!hit) return { duplicate: false }
-  return { duplicate: true, lastTs: hit.ts, lastDelivery: hit.delivery }
+  const recent = rev.find((e) => {
+    if (e.dedupeKey !== dedupeKey || e.ts < cutoff) return false
+    if (e.resolution === 'confirmed_not_sent' || e.resolution === 'manual_closed') return false
+    return e.delivery === 'verified' || e.resolution === 'confirmed_sent'
+  })
+  if (recent) {
+    return {
+      duplicate: true,
+      reason: 'recent_sent',
+      attemptId: recent.attemptId,
+      lastTs: recent.ts,
+      lastDelivery: recent.delivery,
+    }
+  }
+  return { duplicate: false }
 }
 
 export function recordSendLedger(entry: SendLedgerEntry): void {
   try {
-    const p = sendLedgerPath()
-    mkdirSync(dirname(p), { recursive: true })
     const ledger = loadSendLedger()
     ledger.entries.push(entry)
-    if (ledger.entries.length > 200) {
-      ledger.entries = ledger.entries.slice(-200)
-    }
-    writeFileSync(p, JSON.stringify(ledger, null, 2), 'utf8')
+    saveSendLedger(ledger)
   } catch {
     // non-fatal ledger write
   }
 }
 
+function upsertSendLedgerEntry(entry: SendLedgerEntry): void {
+  const ledger = loadSendLedger()
+  if (entry.attemptId) {
+    const idx = ledger.entries.findIndex((e) => e.attemptId === entry.attemptId)
+    if (idx >= 0) {
+      ledger.entries[idx] = { ...ledger.entries[idx], ...entry }
+      saveSendLedger(ledger)
+      return
+    }
+  }
+  ledger.entries.push(entry)
+  saveSendLedger(ledger)
+}
+
+export function inspectLedgerHealth(): {
+  status: 'ok' | 'missing' | 'corrupted'
+  totalEntries: number
+  unresolvedCount: number
+  inflightCount: number
+  backupPath?: string
+} {
+  const { ledger, status, backupPath } = loadSendLedgerWithStatus()
+  let unresolvedCount = 0
+  let inflightCount = 0
+  for (const e of ledger.entries) {
+    if (e.delivery === 'sending') inflightCount += 1
+    if (isUnresolvedEntry(e)) unresolvedCount += 1
+  }
+  return {
+    status,
+    totalEntries: ledger.entries.length,
+    unresolvedCount,
+    inflightCount,
+    ...(backupPath ? { backupPath } : {}),
+  }
+}
+
+export async function reconcileSendAttempt(opts: {
+  attemptId: string
+  verifyDb?: boolean
+  provider?: ChatDataProvider
+  resolution?: Exclude<SendResolutionType, 'db_verified'>
+  evidence?: string
+  operator?: string
+  nowSec?: number
+}): Promise<{ ok: boolean; entry?: SendLedgerEntry; code?: string; message: string }> {
+  const attemptId = String(opts.attemptId || '').trim()
+  if (!attemptId) {
+    return { ok: false, code: 'INVALID_ARGUMENT', message: '缺少 attemptId' }
+  }
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000)
+  const lock = await acquireStateLock(sendLedgerLockPath(), { waitMs: 8000, staleMs: 30_000 })
+  try {
+    reconcileInterruptedSends(nowSec)
+    const ledger = loadSendLedger()
+    const idx = ledger.entries.findIndex((e) => e.attemptId === attemptId)
+    if (idx < 0) {
+      return { ok: false, code: 'ATTEMPT_NOT_FOUND', message: `未找到发送记录: ${attemptId}` }
+    }
+    const entry = ledger.entries[idx]
+
+    if (opts.verifyDb) {
+      if (!opts.provider) {
+        return { ok: false, code: 'PROVIDER_REQUIRED', message: '使用 --verify-db 必须提供本地数据源 Provider' }
+      }
+      if (!entry.target) {
+        return { ok: false, code: 'MISSING_TARGET', message: `记录 ${attemptId} 缺少 target，无法回读核验` }
+      }
+      if (entry.delivery !== 'unknown' && entry.delivery !== 'executed_unverified') {
+        return { ok: false, code: 'NOT_UNRESOLVED', message: `记录 ${attemptId} 当前状态为 ${entry.delivery}，无需回读核销` }
+      }
+      const probeItems: SendItem[] = (entry.textProbes || []).map((t) => ({ type: 'text' as const, text: t }))
+      const check = await verifyDeliveryInLocalDb({
+        source: entry.source,
+        talker: entry.target,
+        provider: opts.provider,
+        items: probeItems.length > 0 ? probeItems : Array.from({ length: entry.itemCount }, () => ({ type: 'file' as const })),
+        preSendSec: entry.watermark?.capturedAtSec ?? entry.ts,
+        watermark: entry.watermark,
+        waitMs: 0,
+      })
+      if (!check.matched) {
+        return { ok: false, entry, code: 'DB_VERIFY_NO_MATCH', message: `回读核验仍未完全匹配: ${check.detail}` }
+      }
+      entry.delivery = 'verified'
+      entry.retry = 'not_needed'
+      entry.deliverySemantics = 'local_db_verified'
+      entry.resolution = 'db_verified'
+      entry.resolvedAt = nowSec
+      entry.resolvedBy = opts.operator?.trim() || 'db-readback'
+      entry.resolutionEvidence = check.detail
+      if (Array.isArray(entry.itemResults)) {
+        entry.itemResults = entry.itemResults.map((it, i) => ({
+          ...it,
+          status: check.itemStatuses[i] === 'verified' ? 'verified' : it.status,
+          ...(check.matchedMessageIds[i] ? { messageId: check.matchedMessageIds[i] } : {}),
+        }))
+      }
+      ledger.entries[idx] = entry
+      saveSendLedger(ledger, nowSec)
+      return { ok: true, entry, message: `已通过本地库回读核销 ${attemptId} → verified` }
+    }
+
+    const allowedRes = new Set(['confirmed_sent', 'confirmed_not_sent', 'manual_closed'])
+    if (!opts.resolution || !allowedRes.has(opts.resolution)) {
+      return { ok: false, code: 'INVALID_RESOLUTION', message: 'resolution 必须是 confirmed_sent / confirmed_not_sent / manual_closed' }
+    }
+    const evidence = String(opts.evidence || '').trim()
+    const operator = String(opts.operator || '').trim()
+    if (!evidence) {
+      return { ok: false, code: 'EVIDENCE_REQUIRED', message: '人工核销必须提供非空 --evidence 说明核实依据' }
+    }
+    if (!operator) {
+      return { ok: false, code: 'OPERATOR_REQUIRED', message: '人工核销必须提供非空 --operator 核销人' }
+    }
+    if (entry.delivery === 'sending') {
+      return { ok: false, code: 'ATTEMPT_STILL_SENDING', message: `记录 ${attemptId} 仍在发送中，禁止人工核销` }
+    }
+    if (entry.delivery !== 'unknown' && entry.delivery !== 'executed_unverified') {
+      return { ok: false, code: 'NOT_UNRESOLVED', message: `记录 ${attemptId} 当前状态为 ${entry.delivery}，不是未决状态` }
+    }
+    entry.resolution = opts.resolution
+    entry.resolvedAt = nowSec
+    entry.resolvedBy = operator
+    entry.resolutionEvidence = evidence
+    if (opts.resolution === 'confirmed_sent') {
+      entry.retry = 'not_needed'
+    } else if (opts.resolution === 'confirmed_not_sent') {
+      entry.retry = 'safe'
+    }
+    ledger.entries[idx] = entry
+    saveSendLedger(ledger, nowSec)
+    return { ok: true, entry, message: `已人工核销 ${attemptId} → resolution=${opts.resolution}` }
+  } finally {
+    lock.release()
+  }
+}
+
 export function readSendLedger(
-  opts: { limit?: number; source?: 'wechat' | 'wecom' | 'all' } | number = {},
+  opts: { limit?: number; source?: 'wechat' | 'wecom' | 'all'; unresolvedOnly?: boolean } | number = {},
 ): SendLedgerEntry[] {
   const norm = typeof opts === 'number' ? { limit: opts } : opts
   const limit = Math.max(1, Math.min(200, norm.limit ?? 20))
   const sourceFilter = norm.source && norm.source !== 'all' ? norm.source : undefined
   const ledger = loadSendLedger()
-  const filtered = sourceFilter
+  let filtered = sourceFilter
     ? ledger.entries.filter((e) => e.source === sourceFilter)
     : ledger.entries
+  if (norm.unresolvedOnly) {
+    filtered = filtered.filter((e) => isUnresolvedEntry(e))
+  }
   return [...filtered].reverse().slice(0, limit)
 }
 
@@ -283,19 +1037,24 @@ export function formatSendLedger(entries: SendLedgerEntry[], format: WxFormat): 
     const rows = [
       `## 发送台账 (${entries.length} 条，最新在前)`,
       '',
-      '| 时间 (UTC) | 来源 | 通道 | 目标 | 状态 | 重试建议 | 幂等键 |',
-      '| --- | --- | --- | --- | --- | --- | --- |',
-      ...entries.map(
-        (e) => `| ${fmtTs(e.ts)} | ${e.source} | ${e.channel} | ${e.displayName} (${e.itemCount}) | ${e.delivery} | ${e.retry} | \`${e.dedupeKey}\` |`,
-      ),
+      '| 时间 (UTC) | 来源 | 通道 | 目标 | 状态 | 重试建议 | 幂等键 | 核销/ID |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+      ...entries.map((e) => {
+        const meta = e.resolution ? `${e.resolution} (${e.attemptId || '-'})` : (isUnresolvedEntry(e) ? `未决 (${e.attemptId || '-'})` : (e.attemptId || '-'))
+        return `| ${fmtTs(e.ts)} | ${e.source} | ${e.channel} | ${e.displayName} (${e.itemCount}) | ${e.delivery} | ${e.retry} | \`${e.dedupeKey}\` | ${meta} |`
+      }),
     ]
     return rows.join('\n')
   }
   const lines = [`=== 发送台账 (${entries.length} 条，最新在前) ===`]
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
+    const attTag = e.attemptId ? ` | id=${e.attemptId}` : ''
+    const resTag = e.resolution
+      ? ` | res=${e.resolution}`
+      : (isUnresolvedEntry(e) ? ' | [未决，请 send-reconcile]' : '')
     lines.push(
-      `${String(i + 1).padStart(2)}. [${fmtTs(e.ts)}] ${e.source}/${e.channel} -> ${e.displayName} (${e.itemCount}项) | delivery=${e.delivery} | retry=${e.retry} | key=${e.dedupeKey}`,
+      `${String(i + 1).padStart(2)}. [${fmtTs(e.ts)}] ${e.source}/${e.channel} -> ${e.displayName} (${e.itemCount}项) | delivery=${e.delivery} | retry=${e.retry} | key=${e.dedupeKey}${attTag}${resTag}`,
     )
   }
   return lines.join('\n')
@@ -408,7 +1167,7 @@ export function resolveDesktopEngine(
       return {
         available: true,
         mode: 'builtin-win32',
-        detail: '内置零依赖 Win32+WinRT 桌面发送引擎就绪',
+        detail: '内置零依赖 Win32+WinRT 拟人化桌面发送引擎就绪 (Per-Monitor V2 DPI)',
       }
     }
     if (preferredBackend === 'builtin') {
@@ -484,11 +1243,66 @@ export function extractBridgeError(
   }
 }
 
-export function validateSendItems(items: SendItem[]): SendItem[] {
+function stripUtf8Bom(text: string): string {
+  return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text
+}
+
+/**
+ * Safely collect outbound items from CLI flags, preferring `--text-file` and `--stdin`
+ * to avoid Windows `cmd.exe %*` newline truncation.
+ */
+export function collectSendItems(input: {
+  text?: string[]
+  textFile?: string[]
+  stdin?: boolean
+  stdinContent?: string
+  image?: string[]
+  file?: string[]
+  sticker?: string[]
+}): SendItem[] {
+  const items: SendItem[] = []
+  for (const t of input.text || []) {
+    items.push({ type: 'text', text: String(t) })
+  }
+  for (const fp of input.textFile || []) {
+    const absPath = resolve(String(fp))
+    if (!existsSync(absPath)) {
+      throw new Error(`文本文件不存在: ${absPath}`)
+    }
+    const content = stripUtf8Bom(readFileSync(absPath, 'utf8')).replace(/\r\n/g, '\n')
+    if (!content.trim()) {
+      throw new Error(`文本文件为空: ${absPath}`)
+    }
+    if (content.includes('\0')) {
+      throw new Error(`文本文件包含 NUL 字节: ${absPath}`)
+    }
+    items.push({ type: 'text', text: content.trimEnd() })
+  }
+  if (input.stdin) {
+    const rawStdin = input.stdinContent !== undefined ? input.stdinContent : readFileSync(0, 'utf8')
+    const stdinTxt = stripUtf8Bom(String(rawStdin)).replace(/\r\n/g, '\n').trimEnd()
+    if (stdinTxt.trim()) {
+      items.push({ type: 'text', text: stdinTxt })
+    }
+  }
+  for (const p of input.image || []) items.push({ type: 'image', path: String(p) })
+  for (const p of input.file || []) items.push({ type: 'file', path: String(p) })
+  for (const p of input.sticker || []) items.push({ type: 'sticker', path: String(p) })
+  if (items.length === 0) {
+    throw new Error('请至少通过 -m/--text、--text-file、--stdin、--image、--file 或 --sticker 提供一条发送内容')
+  }
+  return items
+}
+
+function validateAndInspectSendItems(
+  items: SendItem[],
+  channel: 'desktop' | 'webhook' = 'desktop',
+): { items: SendItem[]; inspectedFiles: Map<number, InspectedOutboundFile> } {
   if (!Array.isArray(items) || items.length < 1 || items.length > 24) {
     throw new Error('发送条目数量必须在 1-24 条之间')
   }
-  return items.map((it, idx) => {
+  const inspectedFiles = new Map<number, InspectedOutboundFile>()
+  const validated: SendItem[] = items.map((it, idx) => {
     if (it.type === 'text') {
       const txt = String(it.text || '')
       if (!txt.trim() || txt.includes('\0')) {
@@ -499,20 +1313,19 @@ export function validateSendItems(items: SendItem[]): SendItem[] {
       }
       return { type: 'text', text: txt }
     }
-    const rawPath = String(it.path || '').trim()
-    if (!rawPath) {
-      throw new Error(`第 ${idx + 1} 条 ${it.type} 消息缺少文件路径`)
+    try {
+      const insp = inspectOutboundFile(String(it.path || ''), it.type, channel)
+      inspectedFiles.set(idx, insp)
+      return { type: it.type, path: insp.absPath }
+    } catch (err: any) {
+      throw new Error(`第 ${idx + 1} 条 ${err?.message || err}`)
     }
-    const absPath = resolve(rawPath)
-    if (!existsSync(absPath)) {
-      throw new Error(`第 ${idx + 1} 条文件不存在: ${absPath}`)
-    }
-    const st = statSync(absPath)
-    if (!st.isFile() || st.size <= 0) {
-      throw new Error(`第 ${idx + 1} 条文件必须是空字节以上的普通文件: ${absPath}`)
-    }
-    return { type: it.type, path: absPath }
   })
+  return { items: validated, inspectedFiles }
+}
+
+export function validateSendItems(items: SendItem[], channel: 'desktop' | 'webhook' = 'desktop'): SendItem[] {
+  return validateAndInspectSendItems(items, channel).items
 }
 
 function clipUtf8ToMaxBytes(text: string, maxBytes: number): { head: string; rest: string } {
@@ -590,6 +1403,8 @@ export async function sendViaWecomWebhook(opts: {
   mentionedList?: string[]
   targetLabel: string
   dedupeKey: string
+  attemptId?: string
+  confirmDigest?: string
   timeoutMs?: number
 }): Promise<SendReport> {
   const timeoutMs = opts.timeoutMs ?? 15_000
@@ -602,19 +1417,27 @@ export async function sendViaWecomWebhook(opts: {
         signal: AbortSignal.timeout(timeoutMs),
       })
       const txt = await res.text()
-      let json: any = {}
+      let json: unknown
       try {
         json = JSON.parse(txt)
       } catch {
-        return { ok: false, errmsg: `HTTP ${res.status}: ${txt.slice(0, 120)}` }
+        const ambiguous = (res.status >= 200 && res.status < 300) || res.status >= 500
+        return { ok: false, ambiguous, errcode: res.status, errmsg: `HTTP ${res.status}: ${txt.slice(0, 120)}` }
       }
-      if (res.ok && json.errcode === 0) {
+      if (!json || typeof json !== 'object' || Array.isArray(json)) {
+        return { ok: false, ambiguous: res.status >= 200 && res.status < 300, errmsg: `Webhook 返回非对象 JSON (HTTP ${res.status})` }
+      }
+      const obj = json as Record<string, unknown>
+      if (res.ok === true && typeof obj.errcode === 'number' && obj.errcode === 0) {
         return { ok: true, errcode: 0 }
       }
+      const errcode = typeof obj.errcode === 'number' ? obj.errcode : res.status
+      const isAmbiguous = res.status >= 500 || (res.ok === true && typeof obj.errcode !== 'number')
       return {
         ok: false,
-        errcode: typeof json.errcode === 'number' ? json.errcode : res.status,
-        errmsg: String(json.errmsg || `HTTP ${res.status}`),
+        ambiguous: isAmbiguous,
+        errcode,
+        errmsg: String(obj.errmsg || `HTTP ${res.status}`),
       }
     } catch (e: any) {
       return {
@@ -639,9 +1462,10 @@ export async function sendViaWecomWebhook(opts: {
     expandedItems.push(item)
   }
 
-  let sentCount = 0
-  for (const item of expandedItems) {
-    let body: Record<string, unknown>
+  // Pre-validate & prepare the ENTIRE batch before dispatching item 0 (zero partial-send from invalid later items).
+  const prepared: Array<{ item: SendItem; body: Record<string, unknown>; sha256?: string }> = []
+  for (let i = 0; i < expandedItems.length; i++) {
+    const item = expandedItems[i]
     if (item.type === 'text') {
       const txt = item.text || ''
       if (opts.markdown) {
@@ -653,28 +1477,37 @@ export async function sendViaWecomWebhook(opts: {
             source: 'wecom',
             target: opts.targetLabel,
             displayName: opts.targetLabel,
-            delivery: sentCount > 0 ? 'unknown' : 'not_delivered',
-            retry: sentCount > 0 ? 'unsafe' : 'safe',
+            delivery: 'not_delivered',
+            deliverySemantics: 'not_delivered',
+            retry: 'safe',
             dbVerified: false,
             itemCount: expandedItems.length,
             dedupeKey: opts.dedupeKey,
+            ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+            ...(opts.confirmDigest ? { confirmDigest: opts.confirmDigest } : {}),
+            code: 'WEBHOOK_VALIDATION_FAILED',
             webhookAlias: opts.webhookAlias,
             error: '企微 Webhook Markdown 单条超过 4096 UTF-8 字节上限（可加 --auto-chunk 自动分片）',
           }
         }
-        body = { msgtype: 'markdown', markdown: { content: txt } }
+        prepared.push({ item, body: { msgtype: 'markdown', markdown: { content: txt } } })
       } else {
-        body = {
-          msgtype: 'text',
-          text: {
-            content: txt,
-            ...(opts.mentionedList?.length ? { mentioned_list: opts.mentionedList } : {}),
+        prepared.push({
+          item,
+          body: {
+            msgtype: 'text',
+            text: {
+              content: txt,
+              ...(opts.mentionedList?.length ? { mentioned_list: opts.mentionedList } : {}),
+            },
           },
-        }
+        })
       }
     } else if (item.type === 'image' && item.path) {
-      const bytes = readFileSync(item.path)
-      if (bytes.length > 2 * 1024 * 1024) {
+      let insp: InspectedOutboundFile
+      try {
+        insp = inspectOutboundFile(item.path, 'image', 'webhook')
+      } catch (err: any) {
         return {
           success: false,
           dryRun: false,
@@ -682,22 +1515,31 @@ export async function sendViaWecomWebhook(opts: {
           source: 'wecom',
           target: opts.targetLabel,
           displayName: opts.targetLabel,
-          delivery: sentCount > 0 ? 'unknown' : 'not_delivered',
-          retry: sentCount > 0 ? 'unsafe' : 'safe',
+          delivery: 'not_delivered',
+          deliverySemantics: 'not_delivered',
+          retry: 'safe',
           dbVerified: false,
           itemCount: expandedItems.length,
           dedupeKey: opts.dedupeKey,
+          ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+          ...(opts.confirmDigest ? { confirmDigest: opts.confirmDigest } : {}),
+          code: 'WEBHOOK_VALIDATION_FAILED',
           webhookAlias: opts.webhookAlias,
-          error: `图片 ${basename(item.path)} 超过企微 Webhook 2MB 上限`,
+          error: String(err?.message || err),
         }
       }
-      body = {
-        msgtype: 'image',
-        image: {
-          base64: bytes.toString('base64'),
-          md5: createHash('md5').update(bytes).digest('hex'),
+      const bytes = readFileSync(insp.absPath)
+      prepared.push({
+        item: { type: 'image', path: insp.absPath },
+        sha256: insp.sha256,
+        body: {
+          msgtype: 'image',
+          image: {
+            base64: bytes.toString('base64'),
+            md5: createHash('md5').update(bytes).digest('hex'),
+          },
         },
-      }
+      })
     } else {
       return {
         success: false,
@@ -706,18 +1548,39 @@ export async function sendViaWecomWebhook(opts: {
         source: 'wecom',
         target: opts.targetLabel,
         displayName: opts.targetLabel,
-        delivery: sentCount > 0 ? 'unknown' : 'not_delivered',
-        retry: sentCount > 0 ? 'unsafe' : 'safe',
+        delivery: 'not_delivered',
+        deliverySemantics: 'not_delivered',
+        retry: 'safe',
         dbVerified: false,
         itemCount: expandedItems.length,
         dedupeKey: opts.dedupeKey,
+        ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+        ...(opts.confirmDigest ? { confirmDigest: opts.confirmDigest } : {}),
+        code: 'WEBHOOK_VALIDATION_FAILED',
         webhookAlias: opts.webhookAlias,
-        error: '企微群机器人 Webhook 仅支持 text / markdown / image（≤2MB），传普通文件请用 desktop 通道',
+        error: '企微群机器人 Webhook 仅支持 text / markdown / image（PNG/JPEG ≤2MB），传普通文件请用 desktop 通道',
       }
     }
+  }
 
-    const r = await postPayload(body)
+  const itemResults: SendItemResult[] = prepared.map((p, idx) => ({
+    index: idx,
+    type: p.item.type,
+    label: itemLabel(p.item),
+    ...(p.sha256 ? { sha256: p.sha256 } : {}),
+    status: 'not_attempted',
+  }))
+
+  let sentCount = 0
+  for (let idx = 0; idx < prepared.length; idx++) {
+    const r = await postPayload(prepared[idx].body)
     if (!r.ok) {
+      const uncertain = Boolean(r.ambiguous || sentCount > 0)
+      itemResults[idx] = {
+        ...itemResults[idx],
+        status: r.ambiguous ? 'pending_verify' : 'failed',
+        detail: r.errmsg || 'unknown',
+      }
       return {
         success: false,
         dryRun: false,
@@ -725,15 +1588,21 @@ export async function sendViaWecomWebhook(opts: {
         source: 'wecom',
         target: opts.targetLabel,
         displayName: opts.targetLabel,
-        delivery: r.ambiguous || sentCount > 0 ? 'unknown' : 'not_delivered',
-        retry: r.ambiguous || sentCount > 0 ? 'unsafe' : 'safe',
+        delivery: uncertain ? 'unknown' : 'not_delivered',
+        deliverySemantics: uncertain ? 'webhook_api_accepted' : 'not_delivered',
+        retry: uncertain ? 'unsafe' : 'safe',
         dbVerified: false,
-        itemCount: expandedItems.length,
+        itemCount: prepared.length,
         dedupeKey: opts.dedupeKey,
+        ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+        ...(opts.confirmDigest ? { confirmDigest: opts.confirmDigest } : {}),
+        itemResults,
+        code: r.ambiguous ? 'WEBHOOK_AMBIGUOUS_RESPONSE' : 'WEBHOOK_API_ERROR',
         webhookAlias: opts.webhookAlias,
         error: `Webhook 推送失败 (${r.errcode ?? 'ERR'}): ${r.errmsg || 'unknown'}`,
       }
     }
+    itemResults[idx] = { ...itemResults[idx], status: 'verified' }
     sentCount += 1
   }
 
@@ -745,13 +1614,62 @@ export async function sendViaWecomWebhook(opts: {
     target: opts.targetLabel,
     displayName: opts.targetLabel,
     delivery: 'verified',
+    deliverySemantics: 'webhook_api_accepted',
     retry: 'not_needed',
     dbVerified: false,
-    itemCount: expandedItems.length,
+    itemCount: prepared.length,
     dedupeKey: opts.dedupeKey,
+    ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+    ...(opts.confirmDigest ? { confirmDigest: opts.confirmDigest } : {}),
+    itemResults,
     webhookAlias: opts.webhookAlias,
     detail: `已通过企微 Webhook 推送 ${sentCount} 条 (${maskWebhookUrl(opts.webhookUrl)})`,
   }
+}
+
+function dbMsgKey(m: { localId: number; serverId?: string; createTime: number }): string {
+  return `${m.localId}|${m.serverId || ''}|${m.createTime}`
+}
+
+export async function captureDbWatermark(
+  provider: ChatDataProvider,
+  talker: string,
+  source: 'wechat' | 'wecom',
+): Promise<DbReadbackWatermark | undefined> {
+  const capturedAtSec = Math.floor(Date.now() / 1000)
+  try {
+    if (source === 'wecom') wecomService.clearCache()
+    const recent = await provider.getMessagesInRange(talker, 30, Math.max(0, capturedAtSec - 60), undefined)
+    let maxLocalId = 0
+    let maxSelfCreateTime = 0
+    const knownSelfKeys: string[] = []
+    for (const m of recent) {
+      if (m.localId > maxLocalId) maxLocalId = m.localId
+      if (m.isSend === 1) {
+        if (m.createTime > maxSelfCreateTime) maxSelfCreateTime = m.createTime
+        knownSelfKeys.push(dbMsgKey(m))
+      }
+    }
+    return { capturedAtSec, maxLocalId, maxSelfCreateTime, knownSelfKeys: knownSelfKeys.slice(-50) }
+  } catch {
+    return undefined
+  }
+}
+
+function matchesTextProbe(text: string, msgText: string): boolean {
+  const needle = compactText(text)
+  const hay = compactText(msgText)
+  if (!needle || !hay) return false
+  if (needle.length <= 32) {
+    return hay.includes(needle)
+  }
+  const head = needle.slice(0, 24)
+  if (!hay.includes(head)) return false
+  if (hay.length >= needle.length - 4) {
+    const tail = needle.slice(-12)
+    return hay.includes(tail)
+  }
+  return true
 }
 
 export async function verifyDeliveryInLocalDb(opts: {
@@ -760,12 +1678,26 @@ export async function verifyDeliveryInLocalDb(opts: {
   provider: ChatDataProvider
   items: SendItem[]
   preSendSec: number
+  watermark?: DbReadbackWatermark
   waitMs?: number
-}): Promise<{ matched: boolean; detail: string }> {
+}): Promise<{
+  matched: boolean
+  matchedCount: number
+  expectedCount: number
+  itemStatuses: SendItemStatus[]
+  matchedMessageIds: string[]
+  detail: string
+}> {
   const initialWait = Math.max(0, Math.min(10_000, opts.waitMs ?? 1200))
   const delays = initialWait > 0 ? [initialWait, 1000, 1500] : [0]
-  const textItems = opts.items.filter((it) => it.type === 'text' && it.text)
-  const probeNeedle = textItems.length > 0 ? compactText(textItems[textItems.length - 1].text || '').slice(0, 24) : ''
+  const expectedCount = opts.items.length
+  const wm = opts.watermark
+  const knownKeys = new Set(wm?.knownSelfKeys || [])
+  const rangeStart = Math.max(0, (wm?.capturedAtSec ?? opts.preSendSec) - 5)
+
+  let lastMatchedCount = 0
+  let lastStatuses: SendItemStatus[] = opts.items.map(() => 'executed_unverified')
+  let lastMsgIds: string[] = opts.items.map(() => '')
   let lastDetail = '本地库暂未同步到己方新消息（可能客户端落盘延迟）'
 
   for (const delay of delays) {
@@ -776,25 +1708,123 @@ export async function verifyDeliveryInLocalDb(opts: {
       wecomService.clearCache()
     }
     try {
-      const msgs = await opts.provider.getMessagesInRange(opts.talker, 20, Math.max(0, opts.preSendSec - 5), undefined)
-      const selfMsgs = msgs.filter((m) => m.isSend === 1 && m.createTime >= opts.preSendSec - 5)
+      const msgs = await opts.provider.getMessagesInRange(opts.talker, 40, rangeStart, undefined)
+      const selfMsgs = msgs.filter((m) => {
+        if (m.isSend !== 1) return false
+        if (wm) {
+          if (knownKeys.has(dbMsgKey(m))) return false
+          if (wm.maxLocalId > 0) {
+            return m.localId > wm.maxLocalId || m.createTime > wm.maxSelfCreateTime
+          }
+          return m.createTime >= wm.capturedAtSec - 2
+        }
+        return m.createTime >= opts.preSendSec - 5
+      })
       if (selfMsgs.length === 0) {
         lastDetail = '本地库暂未同步到己方新消息（可能客户端落盘延迟）'
         continue
       }
-      if (!probeNeedle) {
-        return { matched: true, detail: `本地库已回读到 ${selfMsgs.length} 条己方新媒体消息` }
+
+      const consumed = new Set<number>()
+      const statuses: SendItemStatus[] = opts.items.map(() => 'executed_unverified')
+      const msgIds: string[] = opts.items.map(() => '')
+      let matchedCount = 0
+
+      // Pass 1: exact text & file-name matches (1-to-1 consumption prevents double counting)
+      for (let i = 0; i < opts.items.length; i++) {
+        const it = opts.items[i]
+        if (it.type === 'text' && it.text) {
+          const hitIdx = selfMsgs.findIndex(
+            (m, mi) => !consumed.has(mi) && matchesTextProbe(it.text || '', m.parsedContent || m.content || ''),
+          )
+          if (hitIdx >= 0) {
+            consumed.add(hitIdx)
+            statuses[i] = 'verified'
+            msgIds[i] = selfMsgs[hitIdx].serverId || String(selfMsgs[hitIdx].localId)
+            matchedCount += 1
+          }
+        } else if (it.type === 'file' && it.path) {
+          const fName = basename(it.path).toLowerCase()
+          const hitIdx = selfMsgs.findIndex((m, mi) => {
+            if (consumed.has(mi)) return false
+            const hay = `${m.mediaFileName || ''} ${m.appTitle || ''} ${m.parsedContent || ''} ${m.content || ''}`.toLowerCase()
+            return hay.includes(fName)
+          })
+          if (hitIdx >= 0) {
+            consumed.add(hitIdx)
+            statuses[i] = 'verified'
+            msgIds[i] = selfMsgs[hitIdx].serverId || String(selfMsgs[hitIdx].localId)
+            matchedCount += 1
+          }
+        }
       }
-      const hit = selfMsgs.some((m) => compactText(m.parsedContent || m.content || '').includes(probeNeedle))
-      if (hit) {
-        return { matched: true, detail: '已从本地聊天数据库回读确认己方消息落库' }
+
+      // Pass 2: media/image/sticker & unnamed file fallback (strictly after watermark, 1-to-1)
+      for (let i = 0; i < opts.items.length; i++) {
+        if (statuses[i] === 'verified') continue
+        const it = opts.items[i]
+        if (it.type === 'image' || it.type === 'sticker') {
+          let hitIdx = selfMsgs.findIndex(
+            (m, mi) =>
+              !consumed.has(mi) &&
+              (m.localType === 3 || m.localType === 47 || m.mediaType === 'image' || m.mediaType === 'sticker' || Boolean(m.imageFileName)),
+          )
+          if (hitIdx < 0) {
+            hitIdx = selfMsgs.findIndex((m, mi) => !consumed.has(mi) && m.localType !== 1)
+          }
+          if (hitIdx < 0) {
+            hitIdx = selfMsgs.findIndex((_, mi) => !consumed.has(mi))
+          }
+          if (hitIdx >= 0) {
+            consumed.add(hitIdx)
+            statuses[i] = 'verified'
+            msgIds[i] = selfMsgs[hitIdx].serverId || String(selfMsgs[hitIdx].localId)
+            matchedCount += 1
+          }
+        } else if (it.type === 'file') {
+          let hitIdx = selfMsgs.findIndex((m, mi) => !consumed.has(mi) && m.localType !== 1)
+          if (hitIdx < 0) {
+            hitIdx = selfMsgs.findIndex((_, mi) => !consumed.has(mi))
+          }
+          if (hitIdx >= 0) {
+            consumed.add(hitIdx)
+            statuses[i] = 'verified'
+            msgIds[i] = selfMsgs[hitIdx].serverId || String(selfMsgs[hitIdx].localId)
+            matchedCount += 1
+          }
+        }
       }
-      lastDetail = '已提交发送，但本地库暂未匹配到文本摘要'
+
+      lastMatchedCount = matchedCount
+      lastStatuses = statuses
+      lastMsgIds = msgIds
+      if (matchedCount === expectedCount) {
+        return {
+          matched: true,
+          matchedCount,
+          expectedCount,
+          itemStatuses: statuses,
+          matchedMessageIds: msgIds,
+          detail: expectedCount === 1
+            ? '已从本地聊天数据库回读确认己方消息落库'
+            : `已从本地聊天数据库逐条回读确认全部 ${matchedCount}/${expectedCount} 条己方消息落库`,
+        }
+      }
+      lastDetail = matchedCount > 0
+        ? `本地库仅回读命中 ${matchedCount}/${expectedCount} 条己方新消息（未全部确认，禁止自动重发）`
+        : '已提交发送，但本地库暂未匹配到本次新增消息'
     } catch (e: any) {
       lastDetail = `回读检查异常: ${String(e?.message || e).slice(0, 120)}`
     }
   }
-  return { matched: false, detail: lastDetail }
+  return {
+    matched: false,
+    matchedCount: lastMatchedCount,
+    expectedCount,
+    itemStatuses: lastStatuses,
+    matchedMessageIds: lastMsgIds,
+    detail: lastDetail,
+  }
 }
 
 export async function sendViaDesktopBridge(opts: {
@@ -804,6 +1834,9 @@ export async function sendViaDesktopBridge(opts: {
   provider: ChatDataProvider
   items: SendItem[]
   dedupeKey: string
+  attemptId?: string
+  confirmDigest?: string
+  watermark?: DbReadbackWatermark
   bridge: { dir: string; entry: string }
   navigationMode?: 'auto' | 'keyboard_first'
   humanGuardMs?: number
@@ -907,9 +1940,12 @@ export async function sendViaDesktopBridge(opts: {
     }
   }
 
-  const bridgeOk = execResult.code === 0 && parsed?.ok !== false
+  const bridgeOk = execResult.code === 0 && parsed?.ok === true
   if (!bridgeOk) {
     const extracted = extractBridgeError(parsed, execResult.stderr, execResult.code)
+    const bridgeCode = typeof parsed?.code === 'string' && parsed.code
+      ? parsed.code
+      : (typeof parsed?.error?.code === 'string' && parsed.error.code ? parsed.error.code : undefined)
     return {
       success: false,
       dryRun: false,
@@ -918,10 +1954,14 @@ export async function sendViaDesktopBridge(opts: {
       target: opts.talker,
       displayName: opts.displayName,
       delivery: extracted.delivery,
+      deliverySemantics: extracted.delivery === 'not_delivered' ? 'not_delivered' : 'desktop_ui_submitted',
       retry: extracted.retry,
       dbVerified: false,
       itemCount: opts.items.length,
       dedupeKey: opts.dedupeKey,
+      ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+      ...(opts.confirmDigest ? { confirmDigest: opts.confirmDigest } : {}),
+      ...(bridgeCode ? { code: bridgeCode } : {}),
       bridgeDir: opts.bridge.dir,
       error: extracted.message,
     }
@@ -929,8 +1969,15 @@ export async function sendViaDesktopBridge(opts: {
 
   let dbVerified = false
   let delivery: SendDeliveryState = 'executed_unverified'
+  let deliverySemantics: SendDeliverySemantics = 'desktop_ui_submitted'
   let retry: SendRetrySafety = 'unsafe'
   let detail = '桌面桥接已提交发送'
+  let itemResults: SendItemResult[] = opts.items.map((it, i) => ({
+    index: i,
+    type: it.type,
+    label: itemLabel(it),
+    status: 'executed_unverified',
+  }))
 
   if (opts.verifyDb !== false) {
     const check = await verifyDeliveryInLocalDb({
@@ -939,16 +1986,24 @@ export async function sendViaDesktopBridge(opts: {
       provider: opts.provider,
       items: opts.items,
       preSendSec,
+      watermark: opts.watermark,
       waitMs: opts.verifyWaitMs,
     })
     dbVerified = check.matched
     detail = check.detail
+    itemResults = itemResults.map((r, i) => ({
+      ...r,
+      status: check.itemStatuses[i] || r.status,
+      ...(check.matchedMessageIds[i] ? { messageId: check.matchedMessageIds[i] } : {}),
+    }))
     if (check.matched) {
       delivery = 'verified'
+      deliverySemantics = 'local_db_verified'
       retry = 'not_needed'
     }
   } else {
     delivery = parsed?.disposition?.delivery === 'verified' ? 'verified' : 'executed_unverified'
+    deliverySemantics = delivery === 'verified' ? 'local_db_verified' : 'desktop_ui_submitted'
     retry = delivery === 'verified' ? 'not_needed' : 'unsafe'
   }
 
@@ -969,10 +2024,14 @@ export async function sendViaDesktopBridge(opts: {
     target: opts.talker,
     displayName: opts.displayName,
     delivery,
+    deliverySemantics,
     retry,
     dbVerified,
     itemCount: opts.items.length,
     dedupeKey: opts.dedupeKey,
+    ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+    ...(opts.confirmDigest ? { confirmDigest: opts.confirmDigest } : {}),
+    itemResults,
     bridgeDir: opts.bridge.dir,
     ...(opts.saveAfterShot ? { afterShot: opts.saveAfterShot } : {}),
     detail: `${detail}${bridgeSuffix}`,
@@ -1004,11 +2063,16 @@ export async function navigateToChatSession(opts: {
   bridgeDir?: string
   desktopBackend?: DesktopBackendMode
   navigationMode?: 'auto' | 'keyboard_first'
+  pacing?: DesktopPacingMode
   saveAfterShot?: string
   allowGitRepo?: boolean
   humanGuardMs?: number
   restoreCursor?: boolean
+  restoreFocus?: boolean
+  fallbackSearchQuery?: string
   timeoutMs?: number
+  lockWaitMs?: number
+  bypassRateLimit?: boolean
 }): Promise<NavigateReport> {
   const safeShot = opts.saveAfterShot
     ? assertSafeOutputPath(opts.saveAfterShot, { allowGitRepo: Boolean(opts.allowGitRepo) })
@@ -1028,6 +2092,20 @@ export async function navigateToChatSession(opts: {
     }
   }
 
+  if (!opts.bypassRateLimit) {
+    const risk = checkRiskCooldown(opts.source)
+    if (risk.active) {
+      return {
+        success: false,
+        dryRun: false,
+        source: opts.source,
+        target: opts.target,
+        displayName: opts.displayName,
+        error: `[RISK_COOLDOWN_ACTIVE] 当前处于风控冷却熔断期（剩余 ${risk.remainingSec}s，原因: ${risk.reason}）`,
+      }
+    }
+  }
+
   if (!engine.available || engine.mode === 'none') {
     return {
       success: false,
@@ -1039,137 +2117,170 @@ export async function navigateToChatSession(opts: {
     }
   }
 
-  if (engine.mode === 'builtin-win32') {
-    const res = await nativeOpenOrSendChat({
+  const lock = await acquireDesktopLock({
+    source: opts.source,
+    action: 'open',
+    waitMs: opts.lockWaitMs,
+  })
+  if (!lock.acquired) {
+    return {
+      success: false,
+      dryRun: false,
       source: opts.source,
+      target: opts.target,
+      displayName: opts.displayName,
+      error: `[${lock.code}] ${lock.message}`,
+    }
+  }
+
+  try {
+    if (engine.mode === 'builtin-win32') {
+      const res = await nativeOpenOrSendChat({
+        source: opts.source,
+        sessionName: opts.displayName,
+        navigateOnly: true,
+        navigationMode: opts.navigationMode,
+        pacing: opts.pacing,
+        humanGuardMs: opts.humanGuardMs,
+        restoreCursor: opts.restoreCursor,
+        restoreFocus: opts.restoreFocus,
+        fallbackSearchQuery: opts.fallbackSearchQuery,
+        saveAfterShot: safeShot,
+      })
+      if (!res.ok) {
+        if (res.code === 'RISK_CONTROL_DETECTED') {
+          recordRiskCooldown(opts.source, res.message || 'risk control detected during navigation')
+        } else if (
+          res.code === 'CHAT_TARGET_UNVERIFIED' ||
+          res.code === 'DESKTOP_FOCUS_FAILED' ||
+          res.code === 'WINDOW_NOT_FOUND'
+        ) {
+          recordDesktopFailureStreak(opts.source, res.code)
+        }
+        return {
+          success: false,
+          dryRun: false,
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          bridgeDir: 'builtin-win32',
+          error: res.message || '内置引擎定位会话失败',
+        }
+      }
+      resetDesktopFailureStreak(opts.source)
+      return {
+        success: true,
+        dryRun: false,
+        source: opts.source,
+        target: opts.target,
+        displayName: opts.displayName,
+        bridgeDir: 'builtin-win32',
+        navigationMethod: res.navigationMethod,
+        headerOcrMatched: res.headerOcrMatched,
+        ...(res.afterShotPath ? { afterShot: res.afterShotPath } : {}),
+        detail: `已定位会话 "${opts.displayName}" (builtin-win32, method=${res.navigationMethod || 'unknown'}, headerMatched=${Boolean(res.headerOcrMatched)})`,
+      }
+    }
+
+    const bridge = engine.bridge!
+    const payload = {
+      app: opts.source,
       sessionName: opts.displayName,
+      launchIfMissing: true,
       navigateOnly: true,
-      navigationMode: opts.navigationMode,
-      humanGuardMs: opts.humanGuardMs,
-      restoreCursor: opts.restoreCursor,
-      saveAfterShot: safeShot,
+      navigationMode: opts.navigationMode || 'auto',
+      ...(opts.humanGuardMs !== undefined ? { humanGuardMs: opts.humanGuardMs } : {}),
+      ...(opts.restoreCursor !== undefined ? { restoreCursor: opts.restoreCursor } : {}),
+      ...(safeShot ? { saveAfterShot: safeShot } : {}),
+    }
+
+    const timeoutMs = opts.timeoutMs ?? 60_000
+    const execResult = await new Promise<{ timedOut: boolean; code: number | null; stdout: string; stderr: string }>((resolveRun) => {
+      const child = spawn(
+        process.execPath,
+        [bridge.entry, '--write', '--mode', 'exclusive', 'desktop', 'chat-send', '--stdin'],
+        { cwd: bridge.dir, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
+      )
+      let stdout = ''
+      let stderr = ''
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try { child.kill() } catch {}
+        resolveRun({ timedOut: true, code: null, stdout, stderr })
+      }, timeoutMs)
+
+      child.stdout?.on('data', (chunk) => { stdout += String(chunk) })
+      child.stderr?.on('data', (chunk) => { stderr += String(chunk) })
+      child.on('error', (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveRun({ timedOut: false, code: 1, stdout, stderr: `${stderr}\n${String(err?.message || err)}`.trim() })
+      })
+      child.on('close', (code) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveRun({ timedOut: false, code, stdout, stderr })
+      })
+      child.stdin?.end(JSON.stringify(payload))
     })
-    if (!res.ok) {
+
+    if (execResult.timedOut) {
       return {
         success: false,
         dryRun: false,
         source: opts.source,
         target: opts.target,
         displayName: opts.displayName,
-        bridgeDir: 'builtin-win32',
-        error: res.message || '内置引擎定位会话失败',
+        bridgeDir: bridge.dir,
+        error: `打开会话超时 (${timeoutMs}ms)`,
       }
     }
+
+    let parsed: any = null
+    const lines = execResult.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i].startsWith('{')) {
+        try {
+          parsed = JSON.parse(lines[i])
+          break
+        } catch {
+          // continue
+        }
+      }
+    }
+
+    if (execResult.code !== 0 || parsed?.ok === false) {
+      const extracted = extractBridgeError(parsed, execResult.stderr, execResult.code)
+      return {
+        success: false,
+        dryRun: false,
+        source: opts.source,
+        target: opts.target,
+        displayName: opts.displayName,
+        bridgeDir: bridge.dir,
+        error: extracted.message,
+      }
+    }
+
+    const afterShotPath = typeof parsed?.afterShotPath === 'string' && parsed.afterShotPath ? parsed.afterShotPath : safeShot
     return {
       success: true,
       dryRun: false,
       source: opts.source,
       target: opts.target,
       displayName: opts.displayName,
-      bridgeDir: 'builtin-win32',
-      navigationMethod: res.navigationMethod,
-      headerOcrMatched: res.headerOcrMatched,
-      ...(res.afterShotPath ? { afterShot: res.afterShotPath } : {}),
-      detail: `已定位会话 "${opts.displayName}" (builtin-win32, method=${res.navigationMethod || 'unknown'}, headerMatched=${Boolean(res.headerOcrMatched)})`,
-    }
-  }
-
-  const bridge = engine.bridge!
-  const payload = {
-    app: opts.source,
-    sessionName: opts.displayName,
-    launchIfMissing: true,
-    navigateOnly: true,
-    navigationMode: opts.navigationMode || 'auto',
-    ...(opts.humanGuardMs !== undefined ? { humanGuardMs: opts.humanGuardMs } : {}),
-    ...(opts.restoreCursor !== undefined ? { restoreCursor: opts.restoreCursor } : {}),
-    ...(safeShot ? { saveAfterShot: safeShot } : {}),
-  }
-
-  const timeoutMs = opts.timeoutMs ?? 60_000
-  const execResult = await new Promise<{ timedOut: boolean; code: number | null; stdout: string; stderr: string }>((resolveRun) => {
-    const child = spawn(
-      process.execPath,
-      [bridge.entry, '--write', '--mode', 'exclusive', 'desktop', 'chat-send', '--stdin'],
-      { cwd: bridge.dir, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
-    )
-    let stdout = ''
-    let stderr = ''
-    let settled = false
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      try { child.kill() } catch {}
-      resolveRun({ timedOut: true, code: null, stdout, stderr })
-    }, timeoutMs)
-
-    child.stdout?.on('data', (chunk) => { stdout += String(chunk) })
-    child.stderr?.on('data', (chunk) => { stderr += String(chunk) })
-    child.on('error', (err) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolveRun({ timedOut: false, code: 1, stdout, stderr: `${stderr}\n${String(err?.message || err)}`.trim() })
-    })
-    child.on('close', (code) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolveRun({ timedOut: false, code, stdout, stderr })
-    })
-    child.stdin?.end(JSON.stringify(payload))
-  })
-
-  if (execResult.timedOut) {
-    return {
-      success: false,
-      dryRun: false,
-      source: opts.source,
-      target: opts.target,
-      displayName: opts.displayName,
       bridgeDir: bridge.dir,
-      error: `打开会话超时 (${timeoutMs}ms)`,
+      navigationMethod: typeof parsed?.navigationMethod === 'string' ? parsed.navigationMethod : undefined,
+      headerOcrMatched: typeof parsed?.headerOcrMatched === 'boolean' ? parsed.headerOcrMatched : undefined,
+      ...(afterShotPath ? { afterShot: afterShotPath } : {}),
+      detail: `已定位会话 "${opts.displayName}" (method=${parsed?.navigationMethod || 'unknown'}, headerMatched=${Boolean(parsed?.headerOcrMatched)})`,
     }
-  }
-
-  let parsed: any = null
-  const lines = execResult.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (lines[i].startsWith('{')) {
-      try {
-        parsed = JSON.parse(lines[i])
-        break
-      } catch {
-        // continue
-      }
-    }
-  }
-
-  if (execResult.code !== 0 || parsed?.ok === false) {
-    const extracted = extractBridgeError(parsed, execResult.stderr, execResult.code)
-    return {
-      success: false,
-      dryRun: false,
-      source: opts.source,
-      target: opts.target,
-      displayName: opts.displayName,
-      bridgeDir: bridge.dir,
-      error: extracted.message,
-    }
-  }
-
-  const afterShotPath = typeof parsed?.afterShotPath === 'string' && parsed.afterShotPath ? parsed.afterShotPath : safeShot
-  return {
-    success: true,
-    dryRun: false,
-    source: opts.source,
-    target: opts.target,
-    displayName: opts.displayName,
-    bridgeDir: bridge.dir,
-    navigationMethod: typeof parsed?.navigationMethod === 'string' ? parsed.navigationMethod : undefined,
-    headerOcrMatched: typeof parsed?.headerOcrMatched === 'boolean' ? parsed.headerOcrMatched : undefined,
-    ...(afterShotPath ? { afterShot: afterShotPath } : {}),
-    detail: `已定位会话 "${opts.displayName}" (method=${parsed?.navigationMethod || 'unknown'}, headerMatched=${Boolean(parsed?.headerOcrMatched)})`,
+  } finally {
+    lock.release()
   }
 }
 
@@ -1199,11 +2310,18 @@ export async function executeSend(opts: {
   provider?: ChatDataProvider
   items: SendItem[]
   execute?: boolean
+  stageOnly?: boolean
   bridgeDir?: string
   desktopBackend?: DesktopBackendMode
   navigationMode?: 'auto' | 'keyboard_first'
+  pacing?: DesktopPacingMode
+  bypassRateLimit?: boolean
+  rateLimit?: { perMinute?: number; perHour?: number; perDay?: number }
+  minIntervalSec?: number
   humanGuardMs?: number
   restoreCursor?: boolean
+  restoreFocus?: boolean
+  fallbackSearchQuery?: string
   submitKey?: 'return' | 'ctrl+return'
   allowCurrentSession?: boolean
   saveAfterShot?: string
@@ -1218,8 +2336,12 @@ export async function executeSend(opts: {
   customKey?: string
   allowDuplicate?: boolean
   cooldownSec?: number
+  lockWaitMs?: number
+  confirmDigest?: string
+  policyPath?: string
+  officialChannelHint?: string
 }): Promise<SendReport> {
-  const validItems = validateSendItems(opts.items)
+  const { items: validItems, inspectedFiles } = validateAndInspectSendItems(opts.items, opts.channel)
   const safeShot = opts.saveAfterShot
     ? assertSafeOutputPath(opts.saveAfterShot, { allowGitRepo: Boolean(opts.allowGitRepo) })
     : undefined
@@ -1231,18 +2353,74 @@ export async function executeSend(opts: {
     items: validItems,
     customKey: opts.customKey,
   })
-  const dup = opts.allowDuplicate
-    ? { duplicate: false }
-    : checkDuplicateSend(dedupeKey, opts.cooldownSec ?? 600)
-
+  const confirmDigest = computeConfirmDigest({
+    channel: opts.channel,
+    source: opts.source,
+    target: opts.target,
+    displayName: opts.displayName,
+    items: validItems,
+    inspectedFiles,
+    markdown: opts.markdown,
+    autoChunk: opts.autoChunk,
+    mentionedList: opts.mentionedList,
+    stageOnly: opts.stageOnly,
+  })
+  const mandatoryPolicy = checkMandatoryConfirmPolicy({
+    target: opts.target,
+    displayName: opts.displayName,
+    policyPath: opts.policyPath,
+  })
   const engine = opts.channel === 'desktop'
     ? resolveDesktopEngine(opts.bridgeDir, opts.desktopBackend || 'auto')
     : null
+  const pacing: DesktopPacingMode =
+    opts.pacing === 'fast' || opts.pacing === 'human' || opts.pacing === 'direct'
+      ? opts.pacing
+      : defaultPacingForSource(opts.source)
+  const officialHint = opts.channel === 'desktop' && opts.source === 'wecom'
+    ? (opts.officialChannelHint ?? buildWecomDesktopHint())
+    : opts.officialChannelHint
 
   if (!opts.execute) {
+    const dup = opts.allowDuplicate || opts.stageOnly
+      ? { duplicate: false as const }
+      : checkDuplicateSend(dedupeKey, opts.cooldownSec ?? 600)
+    const rateStatus = opts.channel === 'desktop'
+      ? checkDesktopRateLimit(opts.source, opts.rateLimit)
+      : undefined
+    const riskStatus = opts.channel === 'desktop'
+      ? checkRiskCooldown(opts.source)
+      : undefined
+    const rateWindow = rateStatus
+      ? {
+          minuteCount: rateStatus.minuteCount,
+          minuteMax: rateStatus.minuteMax,
+          hourCount: rateStatus.hourCount,
+          hourMax: rateStatus.hourMax,
+          dayCount: rateStatus.dayCount,
+          dayMax: rateStatus.dayMax,
+        }
+      : undefined
     const readyNote = opts.channel === 'webhook'
       ? `Webhook 就绪 (${maskWebhookUrl(opts.webhookUrl || '')})`
       : engine!.detail
+    const extraNotes: string[] = []
+    if (dup.duplicate) {
+      extraNotes.push(
+        dup.reason === 'unresolved'
+          ? `警告: 存在未决发送 (${dup.attemptId || dup.lastDelivery})，需先对账`
+          : (dup.reason === 'inflight' ? '警告: 存在进行中的同内容发送' : '注意: 10分钟内已发过相同内容'),
+      )
+    }
+    if (mandatoryPolicy.required) {
+      extraNotes.push(`必审目标: ${mandatoryPolicy.reason} (执行时需加 --confirm-digest ${confirmDigest.slice(0, 12)})`)
+    }
+    if (rateWindow) extraNotes.push(`速率 ${rateWindow.minuteCount}/${rateWindow.minuteMax}(分) ${rateWindow.hourCount}/${rateWindow.hourMax}(时) ${rateWindow.dayCount}/${rateWindow.dayMax}(日)`)
+    if (riskStatus?.active) extraNotes.push(`警告: 当前处于风控冷却中（余 ${riskStatus.remainingSec}s: ${riskStatus.reason}）`)
+    if (opts.channel === 'desktop') extraNotes.push(`pacing=${pacing}`)
+    if (opts.stageOnly) extraNotes.push('stage-only=true（仅填入草稿不发送）')
+    if (officialHint) extraNotes.push(officialHint)
+    const suffix = extraNotes.length > 0 ? ` | ${extraNotes.join(' | ')}` : ''
     return {
       success: true,
       dryRun: true,
@@ -1251,18 +2429,26 @@ export async function executeSend(opts: {
       target: opts.target,
       displayName: opts.displayName,
       delivery: 'dry_run',
+      deliverySemantics: 'dry_run',
       retry: 'not_needed',
       dbVerified: false,
       itemCount: validItems.length,
       dedupeKey,
+      confirmDigest,
+      ...(mandatoryPolicy.required ? { mandatoryConfirm: true, mandatoryConfirmReason: mandatoryPolicy.reason } : {}),
+      ...(opts.stageOnly ? { staged: true } : {}),
       ...(engine?.bridge?.dir ? { bridgeDir: engine.bridge.dir } : (engine?.mode === 'builtin-win32' ? { bridgeDir: 'builtin-win32' } : {})),
       ...(safeShot ? { afterShot: safeShot } : {}),
       ...(opts.webhookAlias ? { webhookAlias: opts.webhookAlias } : {}),
-      detail: `预检通过（未执行真实发送，加 --execute 才送达）| ${readyNote}${dup.duplicate ? ' | 注意: 10分钟内已发过相同内容' : ''}`,
+      ...(opts.channel === 'desktop' ? { pacing, rateWindow } : {}),
+      ...(officialHint ? { officialChannelHint: officialHint } : {}),
+      detail: `预检通过（未执行真实发送，加 --execute 才送达）| ${readyNote}${suffix}`,
     }
   }
 
-  if (dup.duplicate) {
+  // Confirm-digest & mandatory-confirm policy enforcement
+  const suppliedDigest = opts.confirmDigest?.trim().toLowerCase()
+  if (mandatoryPolicy.required && !opts.stageOnly && !suppliedDigest) {
     return {
       success: false,
       dryRun: false,
@@ -1271,62 +2457,422 @@ export async function executeSend(opts: {
       target: opts.target,
       displayName: opts.displayName,
       delivery: 'not_delivered',
-      retry: 'not_needed',
+      deliverySemantics: 'not_delivered',
+      retry: 'safe',
       dbVerified: false,
       itemCount: validItems.length,
       dedupeKey,
-      error: `命中 10 分钟幂等防重门禁 (key=${dedupeKey}, lastDelivery=${dup.lastDelivery})；若确需重发请加 --allow-duplicate`,
+      confirmDigest,
+      mandatoryConfirm: true,
+      mandatoryConfirmReason: mandatoryPolicy.reason,
+      code: 'MANDATORY_CONFIRM_REQUIRED',
+      error: `命中本机必审策略（${mandatoryPolicy.reason}），请先 dry-run 复核再携带 --confirm-digest ${confirmDigest.slice(0, 12)} 执行`,
     }
   }
-
-  let report: SendReport
-  if (opts.channel === 'webhook') {
-    if (!opts.webhookUrl) {
-      throw new Error('缺少 Webhook URL')
-    }
-    report = await sendViaWecomWebhook({
-      webhookUrl: opts.webhookUrl,
-      webhookAlias: opts.webhookAlias,
-      items: validItems,
-      markdown: opts.markdown,
-      autoChunk: opts.autoChunk,
-      mentionedList: opts.mentionedList,
-      targetLabel: opts.displayName,
-      dedupeKey,
-    })
-  } else {
-    if (!engine || !engine.available || engine.mode === 'none') {
+  if (suppliedDigest) {
+    const validHex = /^[0-9a-f]{12,64}$/.test(suppliedDigest)
+    if (!validHex || !confirmDigest.startsWith(suppliedDigest)) {
       return {
         success: false,
         dryRun: false,
-        channel: 'desktop',
+        channel: opts.channel,
         source: opts.source,
         target: opts.target,
         displayName: opts.displayName,
         delivery: 'not_delivered',
+        deliverySemantics: 'not_delivered',
         retry: 'safe',
         dbVerified: false,
         itemCount: validItems.length,
         dedupeKey,
-        error: engine?.detail || '未找到可用桌面发送引擎，请检查 --bridge-dir 或改用企微 --via webhook',
+        confirmDigest,
+        code: 'CONFIRM_DIGEST_MISMATCH',
+        error: `确认摘要不匹配（发送目标、正文或附件在预检后已发生变化），已拦截发送；请重新 dry-run 核对`,
       }
     }
-    if (!opts.provider) {
-      throw new Error('desktop 发送通道需要可用的本地数据源 Provider 以便做回读校验')
+  }
+
+  const verifyAllAttachments = (): SendReport | null => {
+    for (const [, insp] of inspectedFiles) {
+      const check = verifyFileIntegrity(insp)
+      if (!check.ok) {
+        return {
+          success: false,
+          dryRun: false,
+          channel: opts.channel,
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          delivery: 'not_delivered',
+          deliverySemantics: 'not_delivered',
+          retry: 'safe',
+          dbVerified: false,
+          itemCount: validItems.length,
+          dedupeKey,
+          confirmDigest,
+          code: 'FILE_TAMPERED_AFTER_PREVIEW',
+          error: check.error || '附件文件在预检后发生变化，已中止发送',
+        }
+      }
     }
+    return null
+  }
+
+  const buildDupBlockReport = (dup: ReturnType<typeof checkDuplicateSend>, rateWindow?: SendReport['rateWindow']): SendReport => {
+    if (dup.reason === 'inflight') {
+      return {
+        success: false,
+        dryRun: false,
+        channel: opts.channel,
+        source: opts.source,
+        target: opts.target,
+        displayName: opts.displayName,
+        delivery: 'not_delivered',
+        deliverySemantics: 'not_delivered',
+        retry: 'unsafe',
+        dbVerified: false,
+        itemCount: validItems.length,
+        dedupeKey,
+        confirmDigest,
+        unresolvedAttemptId: dup.attemptId,
+        code: 'INFLIGHT_SEND_ACTIVE',
+        ...(opts.channel === 'desktop' ? { pacing, rateWindow } : {}),
+        error: `同一内容正在发送中 (attempt=${dup.attemptId || '?'}, key=${dedupeKey})，禁止并发重发`,
+      }
+    }
+    if (dup.reason === 'unresolved') {
+      return {
+        success: false,
+        dryRun: false,
+        channel: opts.channel,
+        source: opts.source,
+        target: opts.target,
+        displayName: opts.displayName,
+        delivery: 'not_delivered',
+        deliverySemantics: 'not_delivered',
+        retry: 'unsafe',
+        dbVerified: false,
+        itemCount: validItems.length,
+        dedupeKey,
+        confirmDigest,
+        unresolvedAttemptId: dup.attemptId,
+        code: 'UNRESOLVED_SEND_BLOCKED',
+        ...(opts.channel === 'desktop' ? { pacing, rateWindow } : {}),
+        error: `命中未决发送永久防重门禁 (attempt=${dup.attemptId || '?'}, lastDelivery=${dup.lastDelivery})；请先运行 wx send-reconcile ${dup.attemptId || '<id>'} 核销（或人工确认后加 --allow-duplicate）`,
+      }
+    }
+    return {
+      success: false,
+      dryRun: false,
+      channel: opts.channel,
+      source: opts.source,
+      target: opts.target,
+      displayName: opts.displayName,
+      delivery: 'not_delivered',
+      deliverySemantics: 'not_delivered',
+      retry: 'not_needed',
+      dbVerified: false,
+      itemCount: validItems.length,
+      dedupeKey,
+      confirmDigest,
+      code: 'DUPLICATE_SEND_BLOCKED',
+      ...(opts.channel === 'desktop' ? { pacing, rateWindow } : {}),
+      error: `命中 10 分钟幂等防重门禁 (key=${dedupeKey}, lastDelivery=${dup.lastDelivery})；若确需重发请加 --allow-duplicate`,
+    }
+  }
+
+  const textProbes = validItems.filter((it) => it.type === 'text' && it.text).map((it) => it.text!)
+  const attemptId = makeAttemptId()
+
+  if (opts.channel === 'webhook') {
+    if (!opts.webhookUrl) {
+      throw new Error('缺少 Webhook URL')
+    }
+    // Phase A: lock ledger -> reconcile -> duplicate check -> reserve `sending`
+    const preLock = await acquireStateLock(sendLedgerLockPath(), { waitMs: 8000, staleMs: 30_000 })
+    try {
+      reconcileInterruptedSends()
+      const dup = opts.allowDuplicate
+        ? { duplicate: false as const }
+        : checkDuplicateSend(dedupeKey, opts.cooldownSec ?? 600)
+      if (dup.duplicate) {
+        return buildDupBlockReport(dup)
+      }
+      const tamperErr = verifyAllAttachments()
+      if (tamperErr) return tamperErr
+      upsertSendLedgerEntry({
+        ts: Math.floor(Date.now() / 1000),
+        attemptId,
+        dedupeKey,
+        confirmDigest,
+        channel: 'webhook',
+        source: opts.source,
+        target: opts.target,
+        displayName: opts.displayName,
+        itemCount: validItems.length,
+        delivery: 'sending',
+        retry: 'unsafe',
+        ownerPid: process.pid,
+        ownerStartedAtMs: getProcessStartApproxMs(),
+      })
+    } finally {
+      preLock.release()
+    }
+
+    let report: SendReport
+    try {
+      report = await sendViaWecomWebhook({
+        webhookUrl: opts.webhookUrl,
+        webhookAlias: opts.webhookAlias,
+        items: validItems,
+        markdown: opts.markdown,
+        autoChunk: opts.autoChunk,
+        mentionedList: opts.mentionedList,
+        targetLabel: opts.displayName,
+        dedupeKey,
+        attemptId,
+        confirmDigest,
+      })
+    } catch (err: any) {
+      report = {
+        success: false,
+        dryRun: false,
+        channel: 'webhook',
+        source: 'wecom',
+        target: opts.displayName,
+        displayName: opts.displayName,
+        delivery: 'unknown',
+        deliverySemantics: 'webhook_api_accepted',
+        retry: 'unsafe',
+        dbVerified: false,
+        itemCount: validItems.length,
+        dedupeKey,
+        attemptId,
+        confirmDigest,
+        code: 'WEBHOOK_AMBIGUOUS_RESPONSE',
+        error: maskWebhookUrl(String(err?.message || err)),
+      }
+    }
+
+    // Phase B: lock ledger -> finalize entry atomically
+    const postLock = await acquireStateLock(sendLedgerLockPath(), { waitMs: 8000, staleMs: 30_000 })
+    try {
+      upsertSendLedgerEntry({
+        ts: Math.floor(Date.now() / 1000),
+        attemptId,
+        dedupeKey,
+        confirmDigest,
+        channel: report.channel,
+        source: report.source,
+        target: opts.target,
+        displayName: report.displayName,
+        itemCount: report.itemCount,
+        delivery: report.delivery,
+        deliverySemantics: report.deliverySemantics,
+        retry: report.retry,
+        itemResults: report.itemResults,
+        detail: report.detail || report.error,
+      })
+    } finally {
+      postLock.release()
+    }
+    return report
+  }
+
+  // Desktop channel
+  if (!engine || !engine.available || engine.mode === 'none') {
+    return {
+      success: false,
+      dryRun: false,
+      channel: 'desktop',
+      source: opts.source,
+      target: opts.target,
+      displayName: opts.displayName,
+      delivery: 'not_delivered',
+      deliverySemantics: 'not_delivered',
+      retry: 'safe',
+      dbVerified: false,
+      itemCount: validItems.length,
+      dedupeKey,
+      confirmDigest,
+      error: engine?.detail || '未找到可用桌面发送引擎，请检查 --bridge-dir 或改用企微 --via webhook',
+    }
+  }
+  if (!opts.provider && !opts.stageOnly) {
+    throw new Error('desktop 发送通道需要可用的本地数据源 Provider 以便做回读校验')
+  }
+
+  const estimatedBatchTimeoutMs = Math.max(60_000, 20_000 + validItems.length * 6_000)
+  const lock = await acquireDesktopLock({
+    source: opts.source,
+    action: 'send',
+    waitMs: opts.lockWaitMs,
+    staleMs: Math.max(DEFAULT_LOCK_STALE_MS, estimatedBatchTimeoutMs + 30_000),
+  })
+  if (!lock.acquired) {
+    return {
+      success: false,
+      dryRun: false,
+      channel: 'desktop',
+      source: opts.source,
+      target: opts.target,
+      displayName: opts.displayName,
+      delivery: 'not_delivered',
+      deliverySemantics: 'not_delivered',
+      retry: 'safe',
+      dbVerified: false,
+      itemCount: validItems.length,
+      dedupeKey,
+      confirmDigest,
+      code: lock.code,
+      pacing,
+      ...(officialHint ? { officialChannelHint: officialHint } : {}),
+      error: lock.message,
+    }
+  }
+
+  let reserved = false
+  let report: SendReport | null = null
+  try {
+    // All mutable state checks MUST execute inside the cross-process desktop lock (eliminates TOCTOU).
+    reconcileInterruptedSends()
+    const rateStatus = checkDesktopRateLimit(opts.source, opts.rateLimit)
+    const riskStatus = checkRiskCooldown(opts.source)
+    const rateWindow = {
+      minuteCount: rateStatus.minuteCount,
+      minuteMax: rateStatus.minuteMax,
+      hourCount: rateStatus.hourCount,
+      hourMax: rateStatus.hourMax,
+      dayCount: rateStatus.dayCount,
+      dayMax: rateStatus.dayMax,
+    }
+
+    if (!opts.bypassRateLimit) {
+      if (riskStatus.active) {
+        return {
+          success: false,
+          dryRun: false,
+          channel: 'desktop',
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          delivery: 'not_delivered',
+          deliverySemantics: 'not_delivered',
+          retry: 'unsafe',
+          dbVerified: false,
+          itemCount: validItems.length,
+          dedupeKey,
+          confirmDigest,
+          code: 'RISK_COOLDOWN_ACTIVE',
+          pacing,
+          rateWindow,
+          ...(officialHint ? { officialChannelHint: officialHint } : {}),
+          error: `当前处于风控冷却熔断期（剩余 ${riskStatus.remainingSec}s，原因: ${riskStatus.reason}）；请先人工核查客户端状态后再恢复`,
+        }
+      }
+      if (!opts.stageOnly && !rateStatus.allowed) {
+        return {
+          success: false,
+          dryRun: false,
+          channel: 'desktop',
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          delivery: 'not_delivered',
+          deliverySemantics: 'not_delivered',
+          retry: 'safe',
+          dbVerified: false,
+          itemCount: validItems.length,
+          dedupeKey,
+          confirmDigest,
+          code: 'DESKTOP_RATE_LIMITED',
+          pacing,
+          rateWindow,
+          ...(officialHint ? { officialChannelHint: officialHint } : {}),
+          error: rateStatus.reason || '触发桌面发送频控门禁，已暂停本次发送',
+        }
+      }
+    }
+
+    const dup = opts.allowDuplicate || opts.stageOnly
+      ? { duplicate: false as const }
+      : checkDuplicateSend(dedupeKey, opts.cooldownSec ?? 600)
+    if (dup.duplicate) {
+      return buildDupBlockReport(dup, rateWindow)
+    }
+
+    const tamperErr = verifyAllAttachments()
+    if (tamperErr) return tamperErr
+
+    // Smooth inter-send pacing avoids bursty desktop sequences without aborting the user's request.
+    if (!opts.stageOnly && !opts.bypassRateLimit) {
+      const spacingWaitMs = computeDesktopSpacingWaitMs(opts.source, { minIntervalSec: opts.minIntervalSec })
+      if (spacingWaitMs > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(spacingWaitMs, 10_000)))
+      }
+    }
+
+    const preSendSec = Math.floor(Date.now() / 1000)
+    const watermark = !opts.stageOnly && opts.provider
+      ? await captureDbWatermark(opts.provider, opts.target, opts.source)
+      : undefined
+
+    // Reserve `sending` entry atomically before touching the desktop UI.
+    if (!opts.stageOnly) {
+      try {
+        upsertSendLedgerEntry({
+          ts: preSendSec,
+          attemptId,
+          dedupeKey,
+          confirmDigest,
+          channel: 'desktop',
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          itemCount: validItems.length,
+          delivery: 'sending',
+          retry: 'unsafe',
+          ownerPid: process.pid,
+          ownerStartedAtMs: getProcessStartApproxMs(),
+          watermark,
+          textProbes,
+        })
+        reserved = true
+      } catch {
+        // non-fatal ledger reservation error
+      }
+    }
+
     if (engine.mode === 'builtin-win32') {
-      const preSendSec = Math.floor(Date.now() / 1000)
+      const autoFallbackQuery = opts.fallbackSearchQuery ?? (
+        opts.source === 'wechat' && /^[a-zA-Z][a-zA-Z0-9_-]{5,}$/.test(opts.target) && !/^wxid_/i.test(opts.target) && !opts.target.includes('@')
+          ? opts.target
+          : undefined
+      )
       const nativeRes = await nativeOpenOrSendChat({
         source: opts.source,
         sessionName: opts.displayName,
         items: validItems,
+        stageOnly: opts.stageOnly,
         navigationMode: opts.navigationMode,
+        pacing,
         submitKey: opts.submitKey,
         humanGuardMs: opts.humanGuardMs,
-        restoreCursor: opts.restoreCursor,
+        restoreCursor: opts.restoreCursor ?? (!opts.stageOnly),
+        restoreFocus: opts.restoreFocus ?? (!opts.stageOnly),
+        fallbackSearchQuery: autoFallbackQuery,
         saveAfterShot: safeShot,
       })
       if (!nativeRes.ok) {
+        if (nativeRes.code === 'RISK_CONTROL_DETECTED') {
+          recordRiskCooldown(opts.source, nativeRes.message || 'risk control detected during send')
+        } else if (
+          nativeRes.code === 'CHAT_TARGET_UNVERIFIED' ||
+          nativeRes.code === 'DESKTOP_FOCUS_FAILED' ||
+          nativeRes.code === 'WINDOW_NOT_FOUND'
+        ) {
+          recordDesktopFailureStreak(opts.source, nativeRes.code)
+        }
         report = {
           success: false,
           dryRun: false,
@@ -1335,37 +2881,90 @@ export async function executeSend(opts: {
           target: opts.target,
           displayName: opts.displayName,
           delivery: nativeRes.delivery,
+          deliverySemantics: nativeRes.delivery === 'not_delivered' ? 'not_delivered' : 'desktop_ui_submitted',
           retry: nativeRes.retry,
           dbVerified: false,
           itemCount: validItems.length,
           dedupeKey,
+          attemptId,
+          confirmDigest,
+          ...(nativeRes.itemResults ? { itemResults: nativeRes.itemResults } : {}),
+          code: nativeRes.code,
           bridgeDir: 'builtin-win32',
+          pacing,
+          rateWindow,
+          ...(nativeRes.filteredWindows ? { filteredWindowCount: nativeRes.filteredWindows.length } : {}),
+          ...(officialHint ? { officialChannelHint: officialHint } : {}),
           error: nativeRes.message || '内置桌面发送失败',
         }
+      } else if (opts.stageOnly || nativeRes.staged) {
+        resetDesktopFailureStreak(opts.source)
+        report = {
+          success: true,
+          dryRun: false,
+          channel: 'desktop',
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          delivery: 'not_delivered',
+          deliverySemantics: 'staged_draft',
+          retry: 'not_needed',
+          dbVerified: false,
+          staged: true,
+          itemCount: validItems.length,
+          dedupeKey,
+          attemptId,
+          confirmDigest,
+          bridgeDir: 'builtin-win32',
+          pacing,
+          rateWindow,
+          ...(nativeRes.filteredWindows ? { filteredWindowCount: nativeRes.filteredWindows.length } : {}),
+          ...(nativeRes.afterShotPath ? { afterShot: nativeRes.afterShotPath } : {}),
+          ...(officialHint ? { officialChannelHint: officialHint } : {}),
+          detail: nativeRes.message || `已填入草稿等待人工确认发送 [pacing=${pacing}, nav=${nativeRes.navigationMethod || 'unknown'}]`,
+        }
       } else {
+        resetDesktopFailureStreak(opts.source)
         let dbVerified = false
         let delivery: SendDeliveryState = nativeRes.delivery
+        let deliverySemantics: SendDeliverySemantics = 'desktop_ui_submitted'
         let retry: SendRetrySafety = nativeRes.retry
         let detail = '内置桌面引擎已提交发送'
-        if (opts.verifyDb !== false) {
+        let itemResults: SendItemResult[] = nativeRes.itemResults || validItems.map((it, i) => ({
+          index: i,
+          type: it.type,
+          label: itemLabel(it),
+          status: 'executed_unverified',
+        }))
+        if (opts.verifyDb !== false && opts.provider) {
           const check = await verifyDeliveryInLocalDb({
             source: opts.source,
             talker: opts.target,
             provider: opts.provider,
             items: validItems,
             preSendSec,
+            watermark,
             waitMs: opts.verifyWaitMs,
           })
           dbVerified = check.matched
           detail = check.detail
+          itemResults = itemResults.map((r, i) => ({
+            ...r,
+            status: check.itemStatuses[i] || r.status,
+            ...(check.matchedMessageIds[i] ? { messageId: check.matchedMessageIds[i] } : {}),
+          }))
           if (check.matched) {
             delivery = 'verified'
+            deliverySemantics = 'local_db_verified'
             retry = 'not_needed'
           }
         }
-        const tags: string[] = []
+        const tags: string[] = [`pacing=${pacing}`]
         if (nativeRes.navigationMethod) tags.push(`nav=${nativeRes.navigationMethod}`)
         if (typeof nativeRes.ocrVerifiedTextCount === 'number') tags.push(`ocrVerified=${nativeRes.ocrVerifiedTextCount}`)
+        if (nativeRes.filteredWindows && nativeRes.filteredWindows.length > 0) {
+          tags.push(`filteredWin=${nativeRes.filteredWindows.length}`)
+        }
         report = {
           success: true,
           dryRun: false,
@@ -1374,12 +2973,20 @@ export async function executeSend(opts: {
           target: opts.target,
           displayName: opts.displayName,
           delivery,
+          deliverySemantics,
           retry,
           dbVerified,
           itemCount: validItems.length,
           dedupeKey,
+          attemptId,
+          confirmDigest,
+          itemResults,
           bridgeDir: 'builtin-win32',
+          pacing,
+          rateWindow,
+          ...(nativeRes.filteredWindows ? { filteredWindowCount: nativeRes.filteredWindows.length } : {}),
           ...(nativeRes.afterShotPath ? { afterShot: nativeRes.afterShotPath } : {}),
+          ...(officialHint ? { officialChannelHint: officialHint } : {}),
           detail: tags.length ? `${detail} [${tags.join(', ')}]` : detail,
         }
       }
@@ -1389,9 +2996,12 @@ export async function executeSend(opts: {
         source: opts.source,
         talker: opts.target,
         displayName: opts.displayName,
-        provider: opts.provider,
+        provider: opts.provider!,
         items: validItems,
         dedupeKey,
+        attemptId,
+        confirmDigest,
+        watermark,
         bridge: { dir: bridge.dir, entry: bridge.entry },
         navigationMode: opts.navigationMode,
         humanGuardMs: opts.humanGuardMs,
@@ -1402,34 +3012,93 @@ export async function executeSend(opts: {
         verifyDb: opts.verifyDb,
         verifyWaitMs: opts.verifyWaitMs,
       })
+      if (report.success) {
+        resetDesktopFailureStreak(opts.source)
+      } else if (report.code === 'RISK_CONTROL_DETECTED') {
+        recordRiskCooldown(opts.source, report.error || 'risk control detected via external bridge')
+      } else if (
+        report.code === 'CHAT_TARGET_UNVERIFIED' ||
+        report.code === 'DESKTOP_FOCUS_FAILED' ||
+        report.code === 'WINDOW_NOT_FOUND'
+      ) {
+        recordDesktopFailureStreak(opts.source, report.code)
+      }
     }
-  }
 
-  recordSendLedger({
-    ts: Math.floor(Date.now() / 1000),
-    dedupeKey,
-    channel: report.channel,
-    source: report.source,
-    displayName: report.displayName,
-    itemCount: report.itemCount,
-    delivery: report.delivery,
-    retry: report.retry,
-  })
-  return report
+    // Write final ledger record BEFORE releasing desktop lock!
+    try {
+      upsertSendLedgerEntry({
+        ts: Math.floor(Date.now() / 1000),
+        attemptId,
+        dedupeKey,
+        confirmDigest,
+        channel: report.channel,
+        source: report.source,
+        target: opts.target,
+        displayName: report.displayName,
+        itemCount: report.itemCount,
+        delivery: report.delivery,
+        deliverySemantics: report.deliverySemantics,
+        retry: report.retry,
+        itemResults: report.itemResults,
+        watermark,
+        textProbes,
+        detail: report.detail || report.error,
+      })
+      reserved = false
+    } catch {
+      // non-fatal ledger finalize
+    }
+    return report
+  } catch (err: any) {
+    if (reserved) {
+      try {
+        upsertSendLedgerEntry({
+          ts: Math.floor(Date.now() / 1000),
+          attemptId,
+          dedupeKey,
+          confirmDigest,
+          channel: 'desktop',
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          itemCount: validItems.length,
+          delivery: 'unknown',
+          retry: 'unsafe',
+          watermark: undefined,
+          textProbes,
+          detail: `unexpected_error_pending_verify: ${String(err?.message || err).slice(0, 120)}`,
+        })
+      } catch {
+        // non-fatal
+      }
+    }
+    throw err
+  } finally {
+    lock.release()
+  }
 }
 
 export function formatSendReport(report: SendReport, format: WxFormat): string {
   if (format === 'json' || format === 'jsonl') {
     return JSON.stringify(report, null, format === 'json' ? 2 : undefined)
   }
-  const tag = report.dryRun ? 'DRY-RUN' : (report.success ? 'OK' : 'FAILED')
+  const tag = report.dryRun ? 'DRY-RUN' : (report.staged ? 'STAGED' : (report.success ? 'OK' : 'FAILED'))
   const parts = [
     `send [${tag}]: channel=${report.channel} source=${report.source} target=${report.displayName}`,
     `delivery=${report.delivery} retry=${report.retry} dbVerified=${report.dbVerified} items=${report.itemCount} key=${report.dedupeKey}`,
   ]
+  if (report.attemptId) parts.push(`attempt=${report.attemptId}`)
+  if (report.confirmDigest) parts.push(`confirmDigest=${report.confirmDigest.slice(0, 12)}`)
+  if (report.deliverySemantics) parts.push(`semantics=${report.deliverySemantics}`)
+  if (report.code) parts.push(`code=${report.code}`)
+  if (report.pacing) parts.push(`pacing=${report.pacing}`)
   if (report.bridgeDir) parts.push(`bridge=${report.bridgeDir}`)
   if (report.afterShot) parts.push(`afterShot=${report.afterShot}`)
   if (report.detail) parts.push(`detail: ${report.detail}`)
+  if (report.officialChannelHint && !report.detail?.includes(report.officialChannelHint)) {
+    parts.push(`hint: ${report.officialChannelHint}`)
+  }
   if (report.error) parts.push(`error: ${report.error}`)
   return parts.join('\n')
 }

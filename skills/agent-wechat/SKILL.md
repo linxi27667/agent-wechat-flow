@@ -3,9 +3,9 @@ name: agent-wechat
 description: Read, search, mirror, brief, watch, extract documents/media/voices, open/reply safely, and push chunked Markdown webhooks for WeChat (微信) and Enterprise WeChat (企业微信 / WXWork) via CLI-First (`wx` / `wecom` / `im` / `agent-wechat`), without requiring an MCP server. Use when the user asks to check WeChat or Enterprise WeChat messages, read multiple groups at once, extract PDF/Office/scanned-PDF attachments, inspect voice transcripts, push briefing/digest to group bots, open/reply to a chat safely, inspect send-log, or dispatch verified UI messages with explicit confirmation.
 ---
 
-# agent-wechat（微信 & 企业微信读写一体 CLI-First 技能 v4.1）
+# agent-wechat（微信 & 企业微信读写一体 CLI-First 技能 v4.5.0）
 
-通过全局零噪声命令 `wx`（个人微信，`agent-wechat` 同义）、`wecom`（企业微信 WXWork 5.x，等价 `wx --source wecom`）与 `im`（跨微信 + 企微双源聚合，等价 `wx --source all`）读取本机合法登录账号的本地聊天数据库、媒体与文档附件，**完全不依赖 MCP Server 或任何外部桌面仓库**；发送端默认内置零外部依赖 Win32+WinRT OCR 原生引擎（`builtin-win32`，同时兼容企微群机器人 Webhook 自动分片与可选 `--bridge-dir`），形成**“探针自检 → 读与多模态解析 → 简报分片/回复预览 → 显式确认投递 → 本地库与台账核验”**单仓自闭环。
+通过全局零噪声命令 `wx`（个人微信，`agent-wechat` 同义）、`wecom`（企业微信 WXWork 5.x，等价 `wx --source wecom`）与 `im`（跨微信 + 企微双源聚合，等价 `wx --source all`）读取本机合法登录账号的本地聊天数据库、媒体与文档附件，**完全不依赖 MCP Server 或任何外部桌面仓库**；企微发送采用 **Webhook 优先 + 低噪顺滑桌面通道**（已绑定群机器人 Webhook 自动直推，其余走内置零外部依赖 Win32+WinRT OCR 原生引擎 `builtin-win32`：Per-Monitor V2 DPI、阴影/无激活壳窗过滤、跨进程全局桌面互斥锁与锁序防 TOCTOU、原子持久化台账、崩溃自愈与永久未决防重、预发水位线回验、摘要绑定与必审策略、附件结构校验、`PrintWindow` 后台无感预检、`direct` 低事件模式、自动防突发间隔、`--stage-only` 半自动草稿、全窗风控补扫与分源冷却熔断），形成**“探针自检 → 读与多模态解析 → Webhook/草稿预检 → 显式确认投递 → 水位线回验与对账闭环”**单仓自闭环。
 
 ## 1. 环境自检与一键自愈
 
@@ -70,16 +70,21 @@ wecom watch --since 10m --interval 3
 im watch --chats "群名A,群名B" --keyword "异常" --format jsonl --duration 60
 wecom watch --once
 
-# 8) 安全打开会话 / 上下文联动回复 / 安全发送 / 台账核查（默认全部 dry-run！）
-wecom webhook add ops-bot "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+# 8) 安全打开会话 / 上下文联动回复 / 安全发送 / 台账核查与对账（默认全部 dry-run！）
+#    企微发送优先匹配已绑定群机器人 Webhook（--chat 绑定群名），其余走低噪顺滑桌面通道（需个人实名加 --personal）
+wecom webhook add ops-bot "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." --chat "示例群"
 wecom webhook list                                      # 始终脱敏显示 ***xxxx
 wecom open "联系人或群名"                               # 仅预检桌面会话跳转（navigateOnly，加 --execute 才切窗，绝不发消息）
-wecom reply "联系人或群名" --context 6 -m "收到，马上核对"  # 先读最近 6 条上下文 + 预检草稿（加 --execute 才发送并回验）
+wecom reply "联系人或群名" --context 6 --text-file draft.txt  # 先读最近 6 条上下文 + 预检草稿（加 --execute 才发送并回验）
 wecom send ops-bot --via webhook -m "今日日报..." --markdown --auto-chunk  # 支持 >4096B Markdown 自动安全分段
 wecom send ops-bot --via webhook -m "今日日报..." --execute
-wecom send "联系人或群名" -m "确认收到" --human-guard-ms 400 --restore-cursor
-wx send "文件传输助手" -m "测试文本" --image "C:\...\a.png" --submit-key return --execute # 默认内置零依赖引擎发送并回读 DB 核验 (`verified`)
-im send-log -n 20                                       # 查看本地发送台账与四态（决定可否安全重发）
+wecom send "联系人或群名" --text-file draft.txt --stage-only --execute     # 半自动安全模式：仅填草稿待人工按回车
+wecom send "联系人或群名" --text-file draft.txt --confirm-digest <12位前缀> --execute # 必审目标须绑定 dry-run 摘要
+wx send "文件传输助手" -m "测试文本" --image "C:\...\a.png" --submit-key return --execute # 内置引擎发送 + 水位线回读核验
+im send-log -n 20                                       # 查看本地发送台账与状态（sending/verified/executed_unverified/unknown/not_delivered）
+im send-log --unresolved -n 20                          # 仅看未决/中断发送条目
+im send-reconcile --recover-interrupted                 # 回收已退出进程的孤儿 sending 记录并收敛为 unknown/unsafe
+wx send-reconcile <attemptId> --verify-db               # 重新回查本地聊天库自动核销未决记录
 
 # 9) 增量本地镜像 / 统计画像 / 单独提取媒体 / 清理快照
 wx mirror --out "%LOCALAPPDATA%\agent-wechat-flow\mirror" --since 30d --format md
@@ -92,7 +97,9 @@ wecom clean
 
 ## 3. 安全与上下文纪律（硬约束）
 
-1. **发送默认预检、严禁超时自动重发**：`send` 默认 `--dry-run` 不产生任何发送副作用，必须人工或用户明确确认后才加 `--execute`；内部带 10 分钟同内容 SHA-256 幂等防重；当返回 `delivery=unknown` / `retry=unsafe` 或超时时，**严禁自动重发**，必须先通过 `read` 或截图核实实际状态。
-2. **`.git` 防泄露门禁**：`mirror`、`media --out`、`doc --render-scanned`、`send --save-shot` 与所有 `--out <file>` 默认拒绝写入任何 Git 仓库或 Obsidian 知识库（触发 `UNSAFE_OUTPUT_PATH`），导出产物必须放在仓库外部目录。
-3. **控制上下文体积**：优先使用 `--since`、`--limit` 与 `--max-chars`（`read`/`grep`/`doc`/`voice` 默认 `12000`，`digest` 默认 `20000`，`briefing` 默认 `16000`）；给 AI 总结优先用 `--format text` 或 `md`，脚本解析用 `--format json` / `jsonl`。
-4. **本地边界与凭据脱敏**：绝不将 DB 密钥、盐值、DPAPI 密文、Webhook `key=` 全文、账号数字 ID 或聊天正文写入 Git 仓或公开文档；读到聊天记录中若含密码，回复中必须脱敏。
+1. **Webhook 优先 + 后台预检连贯突击桌面（企微/微信）**：`wecom send --via auto` 对已用 `--chat` 绑定群名的内部群自动直推群机器人 Webhook，其余走加固后的本地桌面通道——非最小化窗口先经 `PrintWindow` 后台无感完成 OCR 预检与定位，再以紧凑连贯批处理（`direct` 低事件模式、自动还窗还鼠，避免与人工操作长期拉扯）；确需保留聊天窗不切回时加 `--no-restore-focus`，敏感内容可先用 `--stage-only` 填草稿由人工按回车。
+2. **多行正文禁裸走 `cmd.exe -m`**：多行文本务必使用 `--text-file <utf8文件>` 或 `--stdin`（Windows 下优先通过 `.ps1` shim 调用，避免 `cmd.exe %*` 在首个换行符截断后续参数与 `--execute`）。
+3. **原子台账、全局锁串行、永久未决防重与摘要必审**：`send` 默认 `--dry-run`，须人工或用户明确确认后才加 `--execute`；所有 `wx` / `wecom` 桌面写操作经跨进程全局互斥锁串行化（并发返回 `DESKTOP_BUSY`、`retry=safe`），频控/冷却/防重与 `sending` 预占位均在锁内完成；未决记录跨重启永久阻断同内容重发，须通过 `send-reconcile` 核销后放行；支持 `WX_CONFIRM_POLICY_PATH`（默认 `%LOCALAPPDATA%\agent-wechat-flow\confirm-policy.json`）配置必审目标并强制校验 `--confirm-digest`；附件外发前强制校验敏感路径、魔数结构与 SHA-256。分源滑动窗口频控（`wechat`: 5/分·25/时·120/日；`wecom`: 3/分·18/时·60/日）、自动防突发间隔（`wechat` 1s / `wecom` 4s）、连续失败保护冷却（`wecom` 3 次 / 300s）与风控弹窗全窗补扫熔断（`wechat` 1800s / `wecom` 3600s）；返回 `delivery=unknown` / `retry=unsafe` 或超时时，**严禁自动重发**。
+4. **`.git` 防泄露门禁**：`mirror`、`media --out`、`doc --render-scanned`、`send --save-shot` 与所有 `--out <file>` 默认拒绝写入任何 Git 仓库或 Obsidian 知识库（触发 `UNSAFE_OUTPUT_PATH`），导出产物必须放在仓库外部目录。
+5. **控制上下文体积**：优先使用 `--since`、`--limit` 与 `--max-chars`（`read`/`grep`/`doc`/`voice` 默认 `12000`，`digest` 默认 `20000`，`briefing` 默认 `16000`）；给 AI 总结优先用 `--format text` 或 `md`，脚本解析用 `--format json` / `jsonl`。
+6. **本地边界与凭据脱敏**：绝不将 DB 密钥、盐值、DPAPI 密文、Webhook `key=` 全文、账号数字 ID 或聊天正文写入 Git 仓或公开文档；读到聊天记录中若含密码，回复中必须脱敏。

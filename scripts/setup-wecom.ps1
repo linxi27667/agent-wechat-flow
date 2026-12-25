@@ -129,7 +129,8 @@ try {
     Pop-Location
 }
 
-# 5. Generate Windows .cmd & Git Bash wrappers in %USERPROFILE%\.local\bin
+# 5. Generate Windows .ps1 / .cmd & Git Bash wrappers in %USERPROFILE%\.local\bin
+# Note: .ps1 wrappers bypass cmd.exe %* truncation of multiline arguments in PowerShell.
 $localBin = Join-Path $env:USERPROFILE '.local\bin'
 if (-not (Test-Path $localBin)) {
     New-Item -ItemType Directory -Path $localBin -Force | Out-Null
@@ -151,16 +152,30 @@ $wrappers = @(
 )
 
 foreach ($w in $wrappers) {
+    $ps1Path = Join-Path $localBin ($w.Name + '.ps1')
     $cmdPath = Join-Path $localBin ($w.Name + '.cmd')
     $shPath = Join-Path $localBin $w.Name
 
+    $ps1Lines = @(
+        '#!/usr/bin/env pwsh',
+        '$ret = 0',
+        'if ($MyInvocation.ExpectingInput) {',
+        ('  $input | & "' + $nodeExe + '" --no-warnings=ExperimentalWarning "' + $w.EntryWin + '" @args'),
+        '} else {',
+        ('  & "' + $nodeExe + '" --no-warnings=ExperimentalWarning "' + $w.EntryWin + '" @args'),
+        '}',
+        '$ret = $LASTEXITCODE',
+        'exit $ret'
+    )
+    $ps1Body = ($ps1Lines -join "`r`n") + "`r`n"
     $cmdBody = "@echo off`r`n`"$nodeExe`" --no-warnings=ExperimentalWarning `"$($w.EntryWin)`" %*`r`n"
     $shBody = "#!/usr/bin/env sh`nexec `"$nodePosix`" --no-warnings=ExperimentalWarning `"$($w.EntryPosix)`" `"`$@`"`n"
 
+    Write-Utf8NoBom -Path $ps1Path -Content $ps1Body
     Write-Utf8NoBom -Path $cmdPath -Content $cmdBody
     Write-Utf8NoBom -Path $shPath -Content $shBody
 }
-Write-Step "Generated CLI wrappers in $localBin (wx, wecom, im, agent-wechat)"
+Write-Step "Generated CLI wrappers in $localBin (.ps1/.cmd/sh for wx, wecom, im, agent-wechat)"
 
 # 6. Check and update User PATH
 $normalizedTarget = $localBin.TrimEnd('\').ToLowerInvariant()
@@ -268,7 +283,7 @@ if ($foundCsc) {
 $wxConfigFile = Join-Path $env:USERPROFILE '.weflow-cli\config.json'
 $wxVenvPython = Join-Path $env:USERPROFILE '.weflow-cli\venv\Scripts\python.exe'
 Write-Host ''
-Write-Host '=== Setup Complete (v4.1) ===' -ForegroundColor Green
+Write-Host '=== Setup Complete (v4.5.0) ===' -ForegroundColor Green
 if (-not (Test-Path $wxVenvPython)) {
     Write-Host 'Note: Managed Python venv is not created yet; run "wx ready" to create it automatically.' -ForegroundColor Yellow
 }

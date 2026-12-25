@@ -107,7 +107,36 @@ export function resolveWecomBridgePath(): string | null {
   return null
 }
 
-async function runBridge<T>(args: string[], timeoutMs = 120_000): Promise<T> {
+export function defaultWecomKeystorePath(): string {
+  const home = process.env.USERPROFILE || process.env.HOME || homedir()
+  return join(home, '.weflow-cli', 'wecom-keys.json')
+}
+
+/**
+ * Check whether at least one DPAPI-protected raw key entry is cached locally
+ * so routine reads and post-send DB readbacks never silently fall back to
+ * `OpenProcess` / `ReadProcessMemory` scanning on WXWork.exe.
+ */
+export function hasCachedWecomKeyFile(keystorePath = defaultWecomKeystorePath()): boolean {
+  try {
+    if (!existsSync(keystorePath)) return false
+    const raw = JSON.parse(readFileSync(keystorePath, 'utf8')) as {
+      entries?: Record<string, { protectedKeyB64?: string }>
+    }
+    if (!raw?.entries || typeof raw.entries !== 'object') return false
+    return Object.values(raw.entries).some(
+      (entry) => typeof entry?.protectedKeyB64 === 'string' && entry.protectedKeyB64.startsWith('dpapi:'),
+    )
+  } catch {
+    return false
+  }
+}
+
+async function runBridge<T>(
+  args: string[],
+  timeoutMs = 120_000,
+  extraEnv?: Record<string, string>,
+): Promise<T> {
   const bin = resolveWecomBridgePath()
   if (!bin) {
     throw new Error('未找到 wecom-bridge 可执行文件，请在 native/wecom-bridge 下运行 cargo build --release')
@@ -118,6 +147,7 @@ async function runBridge<T>(args: string[], timeoutMs = 120_000): Promise<T> {
       windowsHide: true,
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
     })
     stdout = res.stdout
   } catch (err: any) {
@@ -246,8 +276,9 @@ export function tryFastReuseWecomSnapshot(): WecomSyncReport | null {
 }
 
 export async function syncWecomSnapshot(
-  opts: { probe?: boolean; dataDir?: string; outDir?: string } = {},
+  opts: { probe?: boolean; allowMemoryProbe?: boolean; dataDir?: string; outDir?: string } = {},
 ): Promise<WecomSyncReport> {
+  const allowProbe = Boolean(opts.probe || opts.allowMemoryProbe)
   const cacheKey = `${opts.dataDir || ''}|${opts.outDir || ''}`
   if (!opts.probe && cachedSync && cachedSync.key === cacheKey && Date.now() - cachedSync.fetchedAt < 3000) {
     return cachedSync.report
@@ -259,11 +290,17 @@ export async function syncWecomSnapshot(
       return fast
     }
   }
+  if (!allowProbe && !hasCachedWecomKeyFile()) {
+    throw new Error(
+      'KEY_CACHE_REQUIRED: 未发现本地 DPAPI 缓存密钥，日常读库与发送回验已禁止静默触发 WXWork.exe 内存扫描（请先在无桌面发送并发时单独运行 wecom ready）',
+    )
+  }
   const args = ['sync']
   if (opts.dataDir) args.push('--data-dir', opts.dataDir)
   if (opts.outDir) args.push('--out-dir', opts.outDir)
   if (opts.probe) args.push('--probe')
-  const report = await runBridge<WecomSyncReport>(args, 180_000)
+  const extraEnv = allowProbe ? undefined : { WECOM_NO_MEMORY_PROBE: '1' }
+  const report = await runBridge<WecomSyncReport>(args, 180_000, extraEnv)
   cachedSync = { report, fetchedAt: Date.now(), key: cacheKey }
   return report
 }

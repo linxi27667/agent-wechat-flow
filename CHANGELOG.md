@@ -18,6 +18,19 @@ purpose** - a hand-written "latest is X" is exactly the claim that goes stale he
 
 All notable user-facing changes are recorded here. This project follows [Semantic Versioning](https://semver.org/).
 
+## 4.5.0
+
+> 基于 `v4.2`（`f81caec`）向上演进：完整保留个人微信换机自愈与 `wx doctor` 诊断增强，合并桌面发送防风控加固（Per-Monitor V2 DPI、跨进程桌面锁、Webhook 优先）与 `v4.5` 发送可靠性底座。
+
+- **原子持久化状态锁与损坏备份（`src/wx/sendStore.ts`）**：`send-ledger.json`、`risk-cooldown.json` 与 `webhooks.json` 统一采用临时文件 + `fsync` + 原子重命名写入；损坏 JSON 自动备份为 `.corrupt.<ts>`；台账超 500 条裁剪时永不丢失未决条目。
+- **跨进程全局桌面互斥锁与锁序防 TOCTOU（`src/wx/desktopLock.ts`）**：通过 Windows Named Mutex（`Global/Local\AgentWechatFlowDesktopLock`）+ 原子锁文件串行化 `wx` / `wecom` 桌面操作；频控、冷却、防重与 `sending` 预占位均在锁内完成，避免并发双发与抢焦。
+- **崩溃自愈、永久未决防重与对账 CLI（`send-reconcile`）**：发送前写入带 `ownerPid` 的 `sending` 记录；进程异常退出后自动收敛为 `unknown/unsafe`；未决条目永久阻断同内容重发，支持 `send-reconcile <attemptId> --verify-db` 回查核销、`--resolution/--evidence/--operator` 人工核销、`--recover-interrupted` 孤儿回收，以及 `send-log --unresolved` 过滤。
+- **水位线回验、摘要绑定与必审策略**：派发前采集 `DbReadbackWatermark`（`localId` / `createTime` / 已知己方键），发后做 1-to-1 逐条核验防假阳性；`dry-run` 返回 `confirmDigest`，执行支持 `--confirm-digest` 防篡改，并支持 `WX_CONFIRM_POLICY_PATH`（默认 `%LOCALAPPDATA%\agent-wechat-flow\confirm-policy.json`）配置必审目标。
+- **附件结构校验与 Webhook 严格回执（`src/wx/mediaValidate.ts`）**：拦截敏感目录/文件（`.ssh`/`.env`/`.pem`/密钥/聊天 DB）及伪装可执行文件；校验 PNG/JPEG/GIF/WebP/BMP/PDF/OOXML 魔数与结构；Webhook 派发前完成全批校验并对非 JSON 200 / 字符串 `errcode` / 5xx 严格标为 `unknown/unsafe`。
+- **桌面发送防风控与无感预检（`src/wx/nativeDesktop.ts`）**：启用 `Per-Monitor V2 DPI`、过滤 WXWork 5.x 阴影/工具壳窗、`PrintWindow` 后台无感预检、平滑激活与 `direct`/`human`/`fast` 节奏、分源频控与风控冷却熔断、`--text-file`/`--stdin` 与 `.ps1` shim 防多行截断、`--stage-only` 半自动草稿、长备注省略号截断匹配与多人名群防串群拦截。
+- **企微 Webhook 优先路由与 DPAPI 缓存硬守卫**：`wecom webhook add --chat <群名>` 绑定后，`wecom send --via auto` 自动优先直推 Webhook（并保留 `--mention-all`/`--mentioned`）；`src/wecom/bridge.ts` 与 `native/wecom-bridge/src/main.rs` 新增 `--no-probe` / `WECOM_NO_MEMORY_PROBE=1` 硬守卫，避免日常读库与发送回验静默触发内存扫描。
+- **`doctor` 能力探针扩展（`src/wx/capabilities.ts`）**：新增 `riskCooldown`、`unresolvedSendCount` 与 `ledgerStatus`，并保留 `v4.2` 在内置引擎可用时隐藏 `MISSING_AGENT_DESKTOP` 误报的逻辑。
+
 ## 1.34.0
 
 > 验证过的微信：**4.2.1.11**（`WECHAT_VERIFIED`）。另 Linux 微信 **4.1.13.29** 真机登录实测（`capture-passphrase` 捕获成功、20/20 个库过首页 HMAC、sessions/messages 实读）；**4.1.13.26** 上会话/消息/日报实跑。
