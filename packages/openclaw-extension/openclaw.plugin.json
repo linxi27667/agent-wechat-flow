@@ -1,0 +1,65 @@
+{
+  "id": "agent-wechat-flow",
+  "contracts": {
+    "tools": [
+      "im_history",
+      "im_search",
+      "im_message",
+      "im_media",
+      "im_doc",
+      "im_voice",
+      "im_briefing",
+      "im_send",
+      "im_group_info",
+      "im_org",
+      "im_send_log",
+      "im_status",
+      "im_archive_threads",
+      "im_archive_search",
+      "im_archive_history",
+      "im_archive_moments",
+      "im_archive_favorites",
+      "im_protocol_moments",
+      "im_protocol_contacts",
+      "im_protocol_official_accounts",
+      "im_protocol_stickers",
+      "im_protocol_call"
+    ]
+  },
+  "toolMetadata": {
+    "im_archive_threads": { "optIn": true, "category": "archive", "defaultEnabled": false },
+    "im_archive_search": { "optIn": true, "category": "archive", "defaultEnabled": false },
+    "im_archive_history": { "optIn": true, "category": "archive", "defaultEnabled": false },
+    "im_archive_moments": { "optIn": true, "category": "archive", "defaultEnabled": false },
+    "im_archive_favorites": { "optIn": true, "category": "archive", "defaultEnabled": false },
+    "im_protocol_moments": { "optIn": true, "category": "protocol", "defaultEnabled": false },
+    "im_protocol_contacts": { "optIn": true, "category": "protocol", "defaultEnabled": false, "ownerPrivateOnly": true },
+    "im_protocol_official_accounts": { "optIn": true, "category": "protocol", "defaultEnabled": false, "ownerPrivateOnly": true },
+    "im_protocol_stickers": { "optIn": true, "category": "protocol", "defaultEnabled": false, "ownerPrivateOnly": true },
+    "im_protocol_call": { "optIn": true, "category": "protocol", "defaultEnabled": false, "ownerPrivateOnly": true }
+  },
+  "channels": ["agent-wechat-flow"],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "hubUrl": { "type": "string", "default": "http://127.0.0.1:6175" },
+      "token": { "type": "string" },
+      "accounts": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": ["local:wecom", "local:wechat"]
+      },
+      "dmPolicy": { "type": "string", "enum": ["disabled", "allowlist", "open"], "default": "disabled" },
+      "allowFrom": { "type": "array", "items": { "type": "string" }, "default": [] },
+      "groupPolicy": { "type": "string", "enum": ["disabled", "allowlist", "open"], "default": "disabled" },
+      "groupAllowFrom": { "type": "array", "items": { "type": "string" }, "default": [] },
+      "groups": { "type": "object", "default": {} },
+      "archiveToolsEnabled": { "type": "boolean", "default": false },
+      "protocolToolsEnabled": { "type": "boolean", "default": false }
+    }
+  },
+  "uiHints": {
+    "token": { "sensitive": true }
+  }
+}

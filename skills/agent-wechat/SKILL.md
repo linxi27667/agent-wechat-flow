@@ -3,7 +3,9 @@ name: agent-wechat
 description: Read, search, mirror, brief, watch, extract documents/media/voices, open/reply safely, and push chunked Markdown webhooks for WeChat (微信) and Enterprise WeChat (企业微信 / WXWork) via CLI-First (`wx` / `wecom` / `im` / `agent-wechat`), without requiring an MCP server. Use when the user asks to check WeChat or Enterprise WeChat messages, read multiple groups at once, extract PDF/Office/scanned-PDF attachments, inspect voice transcripts, push briefing/digest to group bots, open/reply to a chat safely, inspect send-log, or dispatch verified UI messages with explicit confirmation.
 ---
 
-# agent-wechat（微信 & 企业微信读写一体 CLI-First 技能 v4.5.0）
+# agent-wechat（微信 & 企业微信读写一体 CLI-First 技能 v5.0.0）
+
+> **v5.0.0 双轨架构**：默认 **`--backend local`**（官方客户端本地快照 + 企微 4-DB WAL + 防风控桌面/Webhook，零协议封号风险）；新增本地回环 Hub 守护进程（`im serve --ui`）、SHA-256 分权令牌（`wx tokens`）、离线官方 Profile 探测（`wx profiles inspect`）、统一 `moments`/`fav` 只读查询、OpenClaw 22 工具扩展（`wx openclaw status|config|check-access`），以及默认禁用、受策略硬锁与 `--ack-ban-risk` 保护的可选外部协议适配器（`wx protocol ...` / `--backend protocol`）。
 
 通过全局零噪声命令 `wx`（个人微信，`agent-wechat` 同义）、`wecom`（企业微信 WXWork 5.x，等价 `wx --source wecom`）与 `im`（跨微信 + 企微双源聚合，等价 `wx --source all`）读取本机合法登录账号的本地聊天数据库、媒体与文档附件，**完全不依赖 MCP Server 或任何外部桌面仓库**；企微发送采用 **Webhook 优先 + 低噪顺滑桌面通道**（已绑定群机器人 Webhook 自动直推，其余走内置零外部依赖 Win32+WinRT OCR 原生引擎 `builtin-win32`：Per-Monitor V2 DPI、阴影/无激活壳窗过滤、跨进程全局桌面互斥锁与锁序防 TOCTOU、原子持久化台账、崩溃自愈与永久未决防重、预发水位线回验、摘要绑定与必审策略、附件结构校验、`PrintWindow` 后台无感预检、`direct` 低事件模式、自动防突发间隔、`--stage-only` 半自动草稿、全窗风控补扫与分源冷却熔断），形成**“探针自检 → 读与多模态解析 → Webhook/草稿预检 → 显式确认投递 → 水位线回验与对账闭环”**单仓自闭环。
 

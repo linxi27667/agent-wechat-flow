@@ -161,6 +161,9 @@ class CleanTest(unittest.TestCase):
     def test_collapses_whitespace(self):
         self.assertEqual(sm._clean('a\n\n  b'), 'a b')
 
+    def test_strips_backspace_control_char(self):
+        self.assertEqual(sm._clean('示例群\x08联系人A: 正文'), '示例群 联系人A: 正文')
+
 
 
 class TalkerTest(unittest.TestCase):

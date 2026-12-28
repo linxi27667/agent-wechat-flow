@@ -15,8 +15,12 @@
 导入本模块不需要 sqlcipher3：这几个函数都不连数据库。
 """
 
+from __future__ import annotations
+
+import html
 import pathlib
 from pathlib import Path
+import re
 
 # 与 message_*.db 同目录、但不是消息分片的派生库。
 SHARD_EXCLUDED = {'message_fts.db', 'message_resource.db'}
@@ -225,3 +229,392 @@ def connect_readonly(db_path, key_raw):
     """
     import nt_decrypt
     return nt_decrypt.connect_readonly(db_path, key_raw)
+
+
+# ============================================================================
+# 合并转发聊天记录（AppMsg type=19 / <recorditem>）单真源解析与渲染
+# 与 TS 侧 `src/core/appMsgFormat.ts` 保持相同常量，避免 3.x / 4.x 口径分叉。
+# ============================================================================
+MAX_FORWARD_DEPTH = 12
+MAX_FORWARD_NODES = 2000
+FORWARD_MAX_ITEMS = 30
+FORWARD_ITEM_CLIP = 1000
+FORWARD_CLIP = 4000
+
+FORWARD_DATATYPE_LABELS = {
+    '2': '[图片]',
+    '3': '[语音]',
+    '4': '[视频]',
+    '5': '[链接]',
+    '6': '[位置]',
+    '8': '[文件]',
+    '17': '[聊天记录]',
+    '19': '[小程序]',
+}
+
+_FORWARD_DATATYPE_KINDS = {
+    '1': 'text',
+    '2': 'image',
+    '3': 'voice',
+    '4': 'video',
+    '5': 'link',
+    '6': 'location',
+    '8': 'file',
+    '17': 'record',
+    '19': 'miniprogram',
+}
+
+_CTRL_CHARS_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+_FORWARD_PLACEHOLDERS = ('null', 'undefined', '0')
+_CDATA_RE = re.compile(r'<!\[CDATA\[([\s\S]*?)\]\]>')
+
+
+def sanitize_control_chars(text: str) -> str:
+    """清理微信 FTS/XML 偶发的 ASCII 控制字符（如 `\\x08` / `\\b`），保留换行与制表符。"""
+    cleaned = _CTRL_CHARS_RE.sub(' ', str(text or ''))
+    cleaned = re.sub(r'[ \t\r\f\v]+', ' ', cleaned)
+    lines = [ln.strip() for ln in cleaned.split('\n')]
+    return '\n'.join(ln for ln in lines if ln != '').strip()
+
+
+def _strip_cdata(value: str) -> str:
+    return _CDATA_RE.sub(lambda m: m.group(1), value or '')
+
+
+def xml_balanced_blocks(text: str, tag: str, include_attrs: bool = False):
+    """按配对标签层级切出顶层块；跳过 `<tag />` 自闭合标签。
+
+    当 `include_attrs=True` 时 yield `(attrs_str, inner_str)`；否则 yield `inner_str`。
+    """
+    src = text or ''
+    open_re = re.compile(r'<%s(\s[^>]*)?>' % re.escape(tag))
+    close = '</%s>' % tag
+    pos = 0
+    while True:
+        m = open_re.search(src, pos)
+        if not m:
+            return
+        attrs = m.group(1) or ''
+        # 跳过自闭合标签 `<tag .../>`
+        if attrs.rstrip().endswith('/'):
+            pos = m.end()
+            continue
+        depth = 1
+        i = m.end()
+        while depth and i < len(src):
+            nxt_open = open_re.search(src, i)
+            nxt_close = src.find(close, i)
+            if nxt_close < 0:
+                return
+            if nxt_open and nxt_open.start() < nxt_close:
+                n_attrs = nxt_open.group(1) or ''
+                if not n_attrs.rstrip().endswith('/'):
+                    depth += 1
+                i = nxt_open.end()
+            else:
+                depth -= 1
+                i = nxt_close + len(close)
+                if depth == 0:
+                    inner = src[m.end():nxt_close]
+                    yield (attrs, inner) if include_attrs else inner
+        pos = i
+
+
+def _forward_tag_text(block: str, *tags: str) -> str:
+    for tag in tags:
+        m = re.search(
+            r'<%s(?:\s[^>/]*)?>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?</%s>' % (re.escape(tag), re.escape(tag)),
+            block or '',
+        )
+        if m:
+            raw = html.unescape(m.group(1).strip())
+            plain = re.sub(r'<[^>]+>', ' ', raw)
+            cleaned = sanitize_control_chars(plain)
+            if cleaned:
+                return cleaned
+    return ''
+
+
+def _extract_record_inner(raw: str) -> str:
+    text = str(raw or '')
+    if not text:
+        return ''
+    record = next(iter(xml_balanced_blocks(text, 'recorditem')), None)
+    if record is None and ('&lt;recorditem' in text or '&lt;recordinfo' in text):
+        unescaped = html.unescape(_strip_cdata(text))
+        record = next(iter(xml_balanced_blocks(unescaped, 'recorditem')), None)
+        if record is None and '<recordinfo' in unescaped:
+            return unescaped
+    if record is None:
+        return ''
+    inner = _strip_cdata(record)
+    if any(tok in inner for tok in ('&lt;recordinfo', '&lt;datalist', '&lt;dataitem', '&lt;recorditem')):
+        inner = html.unescape(inner)
+    return inner
+
+
+def parse_forward_items(raw: str, depth: int = 0, state: dict | None = None) -> tuple[list[dict], str | None]:
+    """递归解析微信合并转发 `<recorditem>` 子消息列表。
+
+    返回 `(items, truncated_reason)`；触发深度（>12）或节点数（>2000）护栏时显式返回原因，
+    绝不静默丢弃数据。
+    """
+    state = state if state is not None else {'nodes': 0, 'truncated': None}
+    if not raw:
+        return [], state['truncated']
+    if depth > MAX_FORWARD_DEPTH:
+        state['truncated'] = state['truncated'] or 'depth'
+        return [], state['truncated']
+
+    record_inner = _extract_record_inner(raw)
+    if not record_inner:
+        return [], state['truncated']
+
+    items: list[dict] = []
+    for attrs, item_xml in xml_balanced_blocks(record_inner, 'dataitem', include_attrs=True):
+        if state['nodes'] >= MAX_FORWARD_NODES:
+            state['truncated'] = state['truncated'] or 'nodes'
+            break
+        state['nodes'] += 1
+
+        dt_match = re.search(r'datatype\s*=\s*["\']?(\d+)["\']?', attrs or '')
+        datatype = dt_match.group(1) if dt_match else '1'
+        kind = _FORWARD_DATATYPE_KINDS.get(datatype, 'other')
+
+        title = _forward_tag_text(item_xml, 'datatitle', 'title')[:200]
+        desc = _forward_tag_text(item_xml, 'datadesc', 'desc', 'description')[:FORWARD_ITEM_CLIP]
+        source = _forward_tag_text(item_xml, 'sourcename')[:60]
+        src_time = _forward_tag_text(item_xml, 'sourcetime')[:40]
+        link = _forward_tag_text(item_xml, 'link')[:500] if datatype == '5' else ''
+        file_ext = _forward_tag_text(item_xml, 'datafmt')[:20] if datatype == '8' else ''
+        file_size = _forward_tag_text(item_xml, 'datasize')[:32] if datatype == '8' else ''
+
+        # 检查嵌套转发：先在 item_xml 中还原可能的转义标签再递归
+        nested_items: list[dict] = []
+        if datatype == '17' or '<recorditem' in item_xml or '&lt;recorditem' in item_xml:
+            nested_src = html.unescape(_strip_cdata(item_xml)) if '&lt;recorditem' in item_xml else item_xml
+            if '<recorditem' in nested_src or '<recordinfo' in nested_src:
+                nested_items, _ = parse_forward_items(nested_src, depth + 1, state)
+
+        entry: dict = {
+            'type': kind,
+            'datatype': datatype,
+            'title': title,
+            'desc': desc,
+            'source': source,
+            'time': src_time,
+        }
+        if link:
+            entry['link'] = link
+        if file_ext:
+            entry['fileExt'] = file_ext
+        if file_size:
+            entry['fileSize'] = file_size
+        if nested_items:
+            entry['items'] = nested_items
+        if state['truncated'] and depth == 0:
+            entry['truncated'] = state['truncated']
+
+        has_media_label = datatype in FORWARD_DATATYPE_LABELS
+        if title or desc or nested_items or has_media_label:
+            items.append(entry)
+
+    return items, state['truncated']
+
+
+def format_forward_item_text(item: dict) -> str:
+    """单条合并转发子消息 → 可读文本。"""
+    datatype = str(item.get('datatype') or '1')
+    title = sanitize_control_chars(str(item.get('title') or ''))
+    desc = sanitize_control_chars(str(item.get('desc') or ''))
+    link = sanitize_control_chars(str(item.get('link') or ''))
+    nested = item.get('items')
+
+    if isinstance(nested, list) and nested:
+        return '[聊天记录] %s（%d条）' % (title or '合并转发', len(nested))
+    if datatype == '8':
+        return '[文件] %s' % title if title else '[文件]'
+    if datatype == '5':
+        base = '[链接] %s' % title if title else ('[链接] %s' % desc if desc else '[链接]')
+        return '%s (%s)' % (base, link) if link else base
+    label = FORWARD_DATATYPE_LABELS.get(datatype)
+    if label:
+        detail = title or desc
+        return '%s %s' % (label, detail) if detail else label
+    return desc or title or '[消息]'
+
+
+def _render_forward_lines(items: list[dict], indent: int = 0, remaining_budget: list[int] | None = None) -> tuple[list[str], int]:
+    """渲染合并转发条目列表，返回 `(lines, omitted_count)`。"""
+    if remaining_budget is None:
+        remaining_budget = [FORWARD_MAX_ITEMS]
+    lines: list[str] = []
+    omitted = 0
+    prefix = '  ' * indent
+    for it in items:
+        if remaining_budget[0] <= 0:
+            omitted += 1
+            continue
+        remaining_budget[0] -= 1
+        src = sanitize_control_chars(str(it.get('source') or ''))
+        ts = sanitize_control_chars(str(it.get('time') or ''))
+        body = format_forward_item_text(it)
+        head_parts = []
+        if ts:
+            head_parts.append('[%s]' % ts)
+        if src:
+            head_parts.append(src)
+        head = ' '.join(head_parts)
+        line = '%s%s: %s' % (prefix, head, body) if head else '%s%s' % (prefix, body)
+        lines.append(line)
+        nested = it.get('items')
+        if isinstance(nested, list) and nested:
+            sub_lines, sub_omitted = _render_forward_lines(nested, indent + 1, remaining_budget)
+            lines.extend(sub_lines)
+            omitted += sub_omitted
+    return lines, omitted
+
+
+def format_forward_display(
+    title: str,
+    raw_xml: str,
+    des: str = '',
+    max_items: int = FORWARD_MAX_ITEMS,
+    max_chars: int = FORWARD_CLIP,
+) -> str:
+    """将合并转发 AppMsg (type=19) 渲染为完整可读文本。"""
+    clean_title = sanitize_control_chars(title or '')
+    if clean_title.lower() in _FORWARD_PLACEHOLDERS:
+        clean_title = ''
+    clean_des = sanitize_control_chars(des or '')
+    if clean_des.lower() in _FORWARD_PLACEHOLDERS:
+        clean_des = ''
+
+    items, truncated = parse_forward_items(raw_xml)
+    if items:
+        header = '[聊天记录] %s（共 %d 条）' % (clean_title or '合并转发', len(items))
+        budget = [max_items]
+        body_lines, omitted = _render_forward_lines(items, 0, budget)
+        kept_lines = [header]
+        used = len(header)
+        for idx, line in enumerate(body_lines):
+            add = len(line) + 1
+            if used + add > max_chars and len(kept_lines) > 1:
+                omitted += len(body_lines) - idx
+                break
+            kept_lines.append(line)
+            used += add
+        if omitted > 0:
+            kept_lines.append('…（其余 %d 条已省略）' % omitted)
+        elif truncated:
+            kept_lines.append('…（已达安全护栏：%s）' % truncated)
+        result = '\n'.join(kept_lines)
+        if len(result) > max_chars:
+            return result[:max_chars] + '…'
+        return result
+
+    if clean_des:
+        text = '[聊天记录] %s\n%s' % (clean_title, clean_des) if clean_title else '[聊天记录]\n%s' % clean_des
+        return text if len(text) <= max_chars else text[:max_chars] + '…'
+    return '[聊天记录] %s' % clean_title if clean_title else '[聊天记录]'
+
+
+_REC_ID_HEX16_RE = re.compile(rb'[0-9a-f]{16}')
+
+
+def extract_record_rec_id(packed_info: object) -> str:
+    """从 WeChat 4.x 合并转发消息的 `packed_info_data` 中提取 16 位十六进制 `Rec/<rec_id>` 目录 ID。"""
+    if packed_info is None:
+        return ''
+    if isinstance(packed_info, memoryview):
+        raw = packed_info.tobytes()
+    elif isinstance(packed_info, (bytes, bytearray)):
+        raw = bytes(packed_info)
+    elif isinstance(packed_info, str):
+        raw = packed_info.encode('latin-1', 'ignore')
+    else:
+        return ''
+    m = _REC_ID_HEX16_RE.search(raw)
+    return m.group(0).decode('ascii') if m else ''
+
+
+def _parse_int_safe(val: str) -> int:
+    s = (val or '').strip()
+    if not s:
+        return 0
+    try:
+        return max(0, int(s))
+    except ValueError:
+        return 0
+
+
+def extract_forward_media_entries(raw: str) -> dict:
+    """提取合并转发 `AppMsg (type=19)` 外层标题/摘要及带 0-based 原始索引的媒体条目。
+
+    保持 `parse_forward_items` 不变以兼容既有文本展开调用方；此处返回的 `index`
+    严格对应微信 4.x 磁盘缓存路径 `Rec/<rec_id>/F/<index>/` 与 `Img/<index>`。
+    """
+    src = str(raw or '')
+    if not src:
+        return {'title': '', 'snippet': '', 'entries': []}
+
+    outer = re.sub(r'<recorditem[\s\S]*?</recorditem>', '', src, flags=re.I)
+    fwd_title = _forward_tag_text(outer, 'title')[:120]
+    if fwd_title.lower() in _FORWARD_PLACEHOLDERS:
+        fwd_title = ''
+    raw_des = ''
+    des_m = re.search(r'<des(?:\s[^>/]*)?>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?</des>', outer, flags=re.I)
+    if des_m:
+        raw_des = html.unescape(des_m.group(1) or '')
+    des_lines = [sanitize_control_chars(ln) for ln in raw_des.replace('\r', '').split('\n')]
+    des_lines = [ln for ln in des_lines if ln]
+    fwd_snippet = des_lines[0][:120] if des_lines else ''
+
+    record_inner = _extract_record_inner(src)
+    if not record_inner:
+        return {'title': fwd_title, 'snippet': fwd_snippet, 'entries': []}
+
+    if not fwd_title:
+        inner_head = re.sub(r'<datalist[\s\S]*?</datalist>', '', record_inner, flags=re.I)
+        fwd_title = _forward_tag_text(inner_head, 'title')[:120]
+        if fwd_title.lower() in _FORWARD_PLACEHOLDERS:
+            fwd_title = ''
+    if not fwd_snippet:
+        inner_head = re.sub(r'<datalist[\s\S]*?</datalist>', '', record_inner, flags=re.I)
+        desc_m = re.search(r'<desc(?:\s[^>/]*)?>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?</desc>', inner_head, flags=re.I)
+        if desc_m:
+            d_lines = [sanitize_control_chars(ln) for ln in html.unescape(desc_m.group(1) or '').replace('\r', '').split('\n')]
+            d_lines = [ln for ln in d_lines if ln]
+            if d_lines:
+                fwd_snippet = d_lines[0][:120]
+
+    kind_map = {'2': 'image', '4': 'video', '8': 'file'}
+    entries: list[dict] = []
+    for idx, (attrs, item_xml) in enumerate(xml_balanced_blocks(record_inner, 'dataitem', include_attrs=True)):
+        dt_match = re.search(r'datatype\s*=\s*["\']?(\d+)["\']?', attrs or '')
+        datatype = dt_match.group(1) if dt_match else '1'
+        kind = kind_map.get(datatype)
+        if not kind:
+            continue
+        name = _forward_tag_text(item_xml, 'datatitle', 'title')[:260]
+        ext = _forward_tag_text(item_xml, 'datafmt')[:24]
+        size = _parse_int_safe(_forward_tag_text(item_xml, 'datasize', 'fullsize'))
+        md5_val = _forward_tag_text(item_xml, 'fullmd5', 'dataid').lower()
+        if not re.fullmatch(r'[0-9a-f]{32}', md5_val):
+            did_m = re.search(r'\bdataid\s*=\s*["\']([0-9a-fA-F]{32})["\']', attrs or '')
+            md5_val = did_m.group(1).lower() if did_m else ''
+        source = _forward_tag_text(item_xml, 'sourcename')[:60]
+        src_time = _forward_tag_text(item_xml, 'sourcetime')[:40]
+        entries.append({
+            'index': idx,
+            'datatype': datatype,
+            'kind': kind,
+            'name': name,
+            'size': size,
+            'ext': ext,
+            'md5': md5_val,
+            'source': source,
+            'time': src_time,
+        })
+
+    return {'title': fwd_title, 'snippet': fwd_snippet, 'entries': entries}

@@ -11,6 +11,7 @@ import { mergeKeyMap, ntPathsFromScan } from '../utils/keyMapMerge.js'
 import { resolvePackageRoot } from '../utils/packageRoot.js'
 import { clearPythonCommandCache, getPythonCommand, managedVenvPython } from '../utils/python.js'
 import { createPythonProcessEnv } from '../utils/pythonProcessEnv.js'
+import { detectLinuxUhVersion, inspectOfficialProfiles, verifyAndApplyLinuxPassphrase } from './linuxProfile.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -88,6 +89,8 @@ export interface ReadyOptions {
   skipIndex?: boolean
   timeBudget?: number
   fixVenv?: boolean
+  passphrase?: string
+  profileDir?: string
 }
 
 export interface ReadyReport {
@@ -279,7 +282,19 @@ async function collectClientInfo(configuredDbPath: string): Promise<DoctorClient
     }
   }
 
-  if (detectedDataRoot) {
+  if (!detectedDataRoot) {
+    const profile = inspectOfficialProfiles()
+    if (profile.exists && profile.rootPath) {
+      detectedDataRoot = profile.rootPath
+      detectedAccounts = profile.accounts.length
+    }
+  }
+
+  if (!version && process.platform === 'linux') {
+    version = detectLinuxUhVersion(detectedDataRoot || configuredDbPath || undefined)
+  }
+
+  if (detectedDataRoot && detectedAccounts === 0) {
     try {
       detectedAccounts = dbPathService.scanWxids(detectedDataRoot).length
     } catch {
@@ -452,15 +467,42 @@ export async function runReady(opts: ReadyOptions = {}): Promise<ReadyReport> {
     )
     const canTryFastPath = !opts.rescan && !machineMismatch && !hasStalePaths
     const initialProbe = canTryFastPath ? await chatService.listSessionsDetailed(undefined, 1) : null
-    if (initialProbe && !initialProbe.failure && initialProbe.sessions.length > 0) {
+    const explicitPassphrase = String(opts.passphrase || process.env.WX_LINUX_PASSPHRASE || '').trim()
+    if (explicitPassphrase) {
+      const ppRes = await verifyAndApplyLinuxPassphrase(explicitPassphrase, { profileRoot: opts.profileDir })
+      if (!ppRes.ok) {
+        keysStep = { ok: false, action: 'failed', detail: ppRes.error || '口令校验失败' }
+      } else {
+        const recheck = await chatService.listSessionsDetailed(undefined, 1)
+        keysStep = recheck.failure
+          ? {
+              ok: false,
+              action: 'failed',
+              detail: `口令已通过 (${ppRes.passedCount}/${ppRes.totalCount}) 但读库失败: ${recheck.failure.message}`,
+              verifiedCount: ppRes.passedCount,
+              saltTotal: ppRes.totalCount,
+            }
+          : {
+              ok: true,
+              action: 'scanned',
+              detail: `已校验并应用共享口令 (${ppRes.passedCount}/${ppRes.totalCount} 个库)`,
+              verifiedCount: ppRes.passedCount,
+              saltTotal: ppRes.totalCount,
+            }
+      }
+    } else if (initialProbe && !initialProbe.failure && initialProbe.sessions.length > 0) {
       keysStep = { ok: true, action: 'fast-path', detail: '本地配置与数据库已可读（跳过重复扫描）' }
     } else if (process.platform !== 'win32') {
+      const profile = inspectOfficialProfiles(opts.profileDir)
+      const linuxHint = profile.exists
+        ? `已发现 ${profile.accounts.length} 个账号目录 (${profile.rootPath})；请运行 wx ready --passphrase <64位hex> 或 wx raw capture-passphrase`
+        : 'Linux 请先运行: wx raw capture-passphrase（或 wx ready --passphrase <64位hex> --profile-dir <xwechat_files>）'
       keysStep = {
         ok: false,
         action: 'failed',
         detail: process.platform === 'darwin'
-          ? '非 Windows 平台请先运行: wx raw dbkey --scan-macos --save'
-          : 'Linux 请先运行: wx raw capture-passphrase',
+          ? '非 Windows 平台请先运行: wx raw dbkey --scan-macos --save（或传 --passphrase <64位hex>）'
+          : linuxHint,
       }
     } else {
       let clientRunning: boolean | null = null

@@ -237,3 +237,40 @@ test('formatSessions 清理 @openim 前缀；resolveSenderLabel 识别系统消�
   assert.match(rendered, /\[系统\]: \[应用消息\]/)
   assert.match(rendered, /→ C:\\cache\\a\.png \| C:\\cache\\b\.png/)
 })
+
+test('formatSearchHits 保留对象型 forward 并清理控制字符', () => {
+  const payload = {
+    success: true,
+    query: ['示例'],
+    elapsedMs: 12,
+    hits: [
+      {
+        talker: 'wxid_demo',
+        displayName: '示例联系人',
+        kind: '单聊',
+        time: 1700000000,
+        localId: 10,
+        snippet: '示例群\x08联系人A: 正文',
+        forward: {
+          items: [
+            { type: 'text', datatype: '1', source: '联系人A', time: '2026-12-04 10:19:53', title: '', desc: '要求正文' },
+            { type: 'file', datatype: '8', source: '联系人A', time: '2026-12-04 10:19:54', title: '模板.docx', desc: '' },
+          ],
+          count: 2,
+          preview: '[聊天记录] 合并转发（共 2 条）',
+          truncated: null,
+        },
+      },
+    ],
+  }
+
+  const json = JSON.parse(formatSearchHits(payload, 'json'))
+  assert.equal(json.hits[0].content, '示例群 联系人A: 正文')
+  assert.equal(json.hits[0].forward.count, 2)
+  assert.equal(json.hits[0].forward.items[1].title, '模板.docx')
+
+  const text = formatSearchHits(payload, 'text')
+  assert.ok(!text.includes('\x08'))
+  assert.match(text, /\{转发\(2条\):/)
+  assert.match(text, /\[文件\] 模板\.docx/)
+})

@@ -133,10 +133,11 @@ export function parseUntilToTimestamp(input: string, nowSec = Math.floor(Date.no
 
 export function compactText(text: string): string {
   return String(text || '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ' ')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .split('\n')
-    .map((line) => line.trim())
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
     .filter(Boolean)
     .join(' / ')
 }
@@ -462,6 +463,27 @@ export function formatMessages(
   return header + lines.join('\n')
 }
 
+export interface SearchHitForwardItem {
+  type?: string
+  datatype?: string
+  title?: string
+  desc?: string
+  source?: string
+  time?: string
+  link?: string
+  fileExt?: string
+  fileSize?: string
+  items?: SearchHitForwardItem[]
+  truncated?: string
+}
+
+export interface SearchHitForwardObject {
+  items: SearchHitForwardItem[]
+  count?: number
+  preview?: string
+  truncated?: string | null
+}
+
 export interface SearchHitPayload {
   talker: string
   displayName: string
@@ -472,7 +494,7 @@ export interface SearchHitPayload {
   kindHint?: string
   text?: string
   media?: { kind?: string } | null
-  forward?: string[]
+  forward?: string[] | SearchHitForwardObject | null
 }
 
 export interface SearchPayload {
@@ -485,6 +507,36 @@ export interface SearchPayload {
   coverage?: { indexed?: number; total?: number; percent?: number; note?: string }
   hits: SearchHitPayload[]
   truncated?: boolean
+}
+
+function hasForwardData(fwd: SearchHitPayload['forward']): fwd is string[] | SearchHitForwardObject {
+  if (!fwd) return false
+  if (Array.isArray(fwd)) return fwd.length > 0
+  return (Array.isArray(fwd.items) && fwd.items.length > 0) || Boolean(fwd.preview)
+}
+
+function summarizeForwardTag(fwd: SearchHitPayload['forward']): string {
+  if (!fwd) return ''
+  if (Array.isArray(fwd)) {
+    return fwd.length ? ` {转发:${fwd.slice(0, 3).join(' ; ')}}` : ''
+  }
+  const items = Array.isArray(fwd.items) ? fwd.items : []
+  if (items.length === 0) {
+    return fwd.preview ? ` {转发: ${compactText(fwd.preview).slice(0, 120)}}` : ''
+  }
+  const parts = items.slice(0, 5).map((it) => {
+    const dt = String(it.datatype || '')
+    const body = dt === '8'
+      ? (it.title ? `[文件] ${compactText(it.title)}` : '[文件]')
+      : dt === '5'
+        ? (it.title ? `[链接] ${compactText(it.title)}` : '[链接]')
+        : compactText(it.desc || it.title || (it.type ? `[${it.type}]` : ''))
+    const prefix = [it.time ? `[${compactText(it.time)}]` : '', it.source ? compactText(it.source) : ''].filter(Boolean).join(' ')
+    return prefix ? `${prefix}: ${body}` : body
+  }).filter(Boolean)
+  const total = typeof fwd.count === 'number' ? fwd.count : items.length
+  const more = total > 5 ? ` ; …共${total}条` : ''
+  return parts.length ? ` {转发(${total}条): ${parts.join(' ; ')}${more}}` : ''
 }
 
 export function formatSearchHits(
@@ -503,7 +555,7 @@ export function formatSearchHits(
     kind: h.kind,
     content: compactText(h.text || h.snippet || ''),
     ...(h.media?.kind ? { mediaKind: h.media.kind } : {}),
-    ...(Array.isArray(h.forward) && h.forward.length ? { forward: h.forward } : {}),
+    ...(hasForwardData(h.forward) ? { forward: h.forward } : {}),
   }))
 
   if (format === 'json') {
@@ -562,7 +614,7 @@ export function formatSearchHits(
   const lines = items.map((i) => {
     const mediaTag = i.mediaKind ? ` [${i.mediaKind}]` : ''
     const idTag = showId && i.talker ? ` [${i.talker}]` : ''
-    const fwdTag = i.forward?.length ? ` {转发:${i.forward.slice(0, 3).join(' ; ')}}` : ''
+    const fwdTag = summarizeForwardTag(i.forward)
     return format === 'md'
       ? `- **${i.time}** · **${i.chat}**${idTag} (${i.kind})${mediaTag}: ${i.content}${fwdTag}`
       : `[${i.time}] [${i.chat}${idTag}]${mediaTag} ${i.content}${fwdTag}`

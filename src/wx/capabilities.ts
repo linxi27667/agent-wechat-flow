@@ -2,10 +2,24 @@ import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { resolvePackageRoot } from '../utils/packageRoot.js'
+import { inspectProtocolPolicy, loadProtocolConfig } from './backend.js'
 import { resolveDocPythonCommand } from './doc.js'
 import { checkRiskCooldown, discoverDesktopBridge, inspectLedgerHealth, loadWebhookAliases, readSendLedger, resolveDesktopEngine } from './send.js'
+import { listScopedTokens } from './tokens.js'
 
 export interface PlatformCapabilities {
+  backend?: {
+    defaultMode: 'local'
+    protocolPolicyAllowed: boolean
+    protocolPolicySource: string
+    protocolConfigured: boolean
+    protocolBanRiskAcknowledged: boolean
+  }
+  hub?: {
+    activeScopedTokens: number
+    openclawExtensionPresent: boolean
+  }
   delivery: {
     desktopEngine: { available: boolean; mode: 'builtin-win32' | 'external' | 'none'; detail: string }
     desktopBridge: { available: boolean; agentDesktopReady: boolean; dir?: string }
@@ -84,7 +98,28 @@ export function inspectCapabilities(): PlatformCapabilities {
   const localAppData = process.env.LOCALAPPDATA || homedir()
   const wxDatKeyCached = existsSync(join(localAppData, 'agent-wechat-flow', 'wx-cache', 'dat-key.json'))
 
+  const policy = inspectProtocolPolicy()
+  const protoCfg = loadProtocolConfig()
+  let activeScopedTokens = 0
+  try {
+    activeScopedTokens = listScopedTokens().filter((t) => !t.revokedAt).length
+  } catch {
+    activeScopedTokens = 0
+  }
+  const openclawExtensionPresent = existsSync(join(resolvePackageRoot(import.meta.url), 'packages', 'openclaw-extension', 'openclaw.plugin.json'))
+
   return {
+    backend: {
+      defaultMode: 'local',
+      protocolPolicyAllowed: policy.allowed,
+      protocolPolicySource: policy.source,
+      protocolConfigured: protoCfg.enabled,
+      protocolBanRiskAcknowledged: Boolean(protoCfg.banRiskAcknowledgedAt),
+    },
+    hub: {
+      activeScopedTokens,
+      openclawExtensionPresent,
+    },
     delivery: {
       desktopEngine: { available: engine.available, mode: engine.mode, detail: engine.detail },
       desktopBridge: bridge.available
@@ -115,8 +150,18 @@ export function formatCapabilitiesText(cap: PlatformCapabilities): string {
   const coolNote = cool.wechat || cool.wecom ? ` | cooldown[wx=${yn(cool.wechat)},wecom=${yn(cool.wecom)}]` : ''
   const unresNote = cap.delivery.unresolvedSendCount > 0 ? ` | unresolved=${cap.delivery.unresolvedSendCount}` : ''
   const healthNote = cap.delivery.ledgerStatus === 'corrupted' ? ' | ledger=CORRUPTED' : ''
-  return [
+  const lines: string[] = []
+  if (cap.backend) {
+    const hubNote = cap.hub
+      ? ` | hubTokens=${cap.hub.activeScopedTokens} | openclaw=${yn(cap.hub.openclawExtensionPresent)}`
+      : ''
+    lines.push(
+      `backend: default=${cap.backend.defaultMode} | protocolPolicy=${cap.backend.protocolPolicyAllowed ? 'allowed' : `LOCKED(${cap.backend.protocolPolicySource})`} | protocolEnabled=${yn(cap.backend.protocolConfigured)} | banRiskAck=${yn(cap.backend.protocolBanRiskAcknowledged)}${hubNote}`,
+    )
+  }
+  lines.push(
     `delivery: desktopEngine=${eng.mode}(${eng.available ? 'OK' : 'MISSING'})${extNote} | webhooks=${cap.delivery.webhookAliases} | ledger=${cap.delivery.sendLedgerEntries}${unresNote}${healthNote}${coolNote}`,
     `multimodal: docPy=${cap.multimodal.docPython} [fitz=${yn(e.pymupdf)} pypdf=${yn(e.pypdf)} openpyxl=${yn(e.openpyxl)} docx=${yn(e.docx)} pptx=${yn(e.pptx)}] | ffmpeg=${yn(cap.multimodal.ffmpeg)} | wxDatKey=${yn(cap.multimodal.wxDatKeyCached)}`,
-  ].join('\n')
+  )
+  return lines.join('\n')
 }

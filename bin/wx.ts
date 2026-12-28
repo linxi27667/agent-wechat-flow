@@ -73,6 +73,9 @@ import { copyMatchedWecomMedia, locateWecomMedia, type WecomMediaHit } from '../
 import { runWecomDoctor, runWecomReady, type WecomDoctorReport, type WecomReadyReport } from '../src/wecom/ready.js'
 import { cleanWecomSearchIndex } from '../src/wecom/search.js'
 import { wecomService } from '../src/wecom/service.js'
+import { resolveBackendAccess } from '../src/wx/backend.js'
+import { registerV5Commands, resolveProtocolOrExit } from '../src/wx/cliV5.js'
+import type { ProtocolAdapter } from '../src/wx/protocolAdapter.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -87,6 +90,35 @@ if (process.argv[2] === 'raw') {
   )
   process.exit(res.status ?? 1)
 }
+
+// 预解析全局双轨后端参数（与 `send --backend auto|builtin|external` 解耦，零命名冲突）
+let globalBackend: 'local' | 'protocol' = String(process.env.WX_BACKEND || 'local').trim().toLowerCase() === 'protocol'
+  ? 'protocol'
+  : 'local'
+let globalAckBanRisk = false
+{
+  const cleanedArgv: string[] = [process.argv[0], process.argv[1]]
+  const rest = process.argv.slice(2)
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i]
+    if (arg === '--ack-ban-risk') {
+      globalAckBanRisk = true
+      continue
+    }
+    if (arg === '--backend' && i + 1 < rest.length && (rest[i + 1] === 'local' || rest[i + 1] === 'protocol')) {
+      globalBackend = rest[i + 1] as 'local' | 'protocol'
+      i++
+      continue
+    }
+    if (arg === '--backend=local' || arg === '--backend=protocol') {
+      globalBackend = arg.split('=')[1] as 'local' | 'protocol'
+      continue
+    }
+    cleanedArgv.push(arg)
+  }
+  process.argv = cleanedArgv
+}
+let cachedProtocolAdapter: ProtocolAdapter | null = null
 
 function failAndExit(code: string, message: string, format: WxFormat = 'text'): never {
   if (format === 'json' || format === 'jsonl') {
@@ -130,8 +162,25 @@ function resolveSource(raw: unknown, fmt: WxFormat = 'text'): WxSource {
   failAndExit('INVALID_ARGUMENT', `--source 必须是 wechat、wecom 或 all，收到: ${val}`, fmt)
 }
 
+const v5Helpers = {
+  failAndExit,
+  safeParseFormat,
+  parseIntArg,
+  getGlobalBackend: () => globalBackend,
+  getAckBanRisk: () => globalAckBanRisk,
+}
+
+function getActiveProtocolAdapter(fmt: WxFormat = 'text'): ProtocolAdapter {
+  if (!cachedProtocolAdapter) {
+    cachedProtocolAdapter = resolveProtocolOrExit(v5Helpers, fmt)
+  }
+  return cachedProtocolAdapter
+}
+
 function getProvider(source: SingleSource): ChatDataProvider {
-  return source === 'wecom' ? wecomService : chatService
+  if (source === 'wecom') return wecomService
+  if (globalBackend === 'protocol') return getActiveProtocolAdapter('text')
+  return chatService
 }
 
 function sourcePrefix(source: SingleSource): string {
@@ -148,6 +197,14 @@ function getActiveSources(source: WxSource): SingleSource[] {
 }
 
 async function ensureConfigured(source: WxSource, fmt: WxFormat): Promise<void> {
+  if (globalBackend === 'protocol') {
+    const res = resolveBackendAccess({ requested: 'protocol', ackBanRisk: globalAckBanRisk })
+    if (!res.ok) {
+      failAndExit(res.code || 'PROTOCOL_UNAVAILABLE', res.error || '协议后端不可用', fmt)
+    }
+    getActiveProtocolAdapter(fmt)
+    return
+  }
   if (source === 'wecom') return
   if (source !== 'wechat') return
   if (configService.hasMachineKeyMismatch()) {
@@ -358,9 +415,9 @@ const defaultSrc: WxSource = rawDefaultSrc === 'wecom' ? 'wecom' : (rawDefaultSr
 
 program
   .name(defaultSrc === 'wecom' ? 'wecom' : (defaultSrc === 'all' ? 'im' : 'wx'))
-  .description('AI-Native CLI-First 微信与企业微信本地读写一体引擎')
+  .description('AI-Native CLI-First 微信与企业微信读写一体引擎（支持 local 安全底座 + opt-in protocol 适配器 + Hub/OpenClaw）')
   .option('--source <src>', '数据源: wechat | wecom | all', defaultSrc)
-  .version('4.1.0-im')
+  .version('5.0.0')
 
 program
   .command('doctor')
@@ -415,6 +472,8 @@ program
   .option('--skip-index', '跳过全文索引构建/检查')
   .option('--no-fix-venv', '不要自动安装缺失的 Python 依赖（仅个人微信）')
   .option('--time-budget <sec>', '内存扫描时间上限（秒，仅个人微信）', '120')
+  .option('--passphrase <hex>', 'Linux/跨平台 64 位十六进制共享口令（校验后写入配置）')
+  .option('--profile-dir <dir>', '显式指定官方微信 xwechat_files 数据目录')
   .option('--format <fmt>', '输出格式: text | json', 'text')
   .action(async (opts) => {
     const fmt = safeParseFormat(opts.format)
@@ -428,6 +487,8 @@ program
           skipIndex: Boolean(opts.skipIndex),
           timeBudget,
           fixVenv: opts.fixVenv !== false,
+          passphrase: opts.passphrase ? String(opts.passphrase) : undefined,
+          profileDir: opts.profileDir ? String(opts.profileDir) : undefined,
         }),
       ])
       const ok = wecomReport.ok || wechatReport.ok
@@ -457,6 +518,8 @@ program
       skipIndex: Boolean(opts.skipIndex),
       timeBudget,
       fixVenv: opts.fixVenv !== false,
+      passphrase: opts.passphrase ? String(opts.passphrase) : undefined,
+      profileDir: opts.profileDir ? String(opts.profileDir) : undefined,
     })
     if (fmt === 'json' || fmt === 'jsonl') {
       console.log(JSON.stringify(report, null, 2))
@@ -823,6 +886,19 @@ program
       failAndExit('MISSING_QUERY', '检索关键词不能为空', fmt)
     }
     await ensureConfigured(src, fmt)
+    if (globalBackend === 'protocol') {
+      const adapter = getActiveProtocolAdapter(fmt)
+      try {
+        const res = await adapter.searchMessages(String(query).trim(), {
+          limit,
+          threadId: opts.chat ? String(opts.chat).split(',')[0]?.trim() : undefined,
+        })
+        emitOutput(JSON.stringify(res, null, fmt === 'json' ? 2 : undefined), fmt, opts)
+      } catch (e: any) {
+        failAndExit('PROTOCOL_REQUEST_FAILED', String(e?.message || e), fmt)
+      }
+      return
+    }
 
     let sinceSec: number | undefined
     let untilSec: number | undefined
@@ -1186,7 +1262,7 @@ program
 
 program
   .command('media <talker>')
-  .description('提取或定位指定会话的媒体（个人微信 `.dat`/文件/视频/语音；企微 `CacheMapping` + Cache 明文路径）')
+  .description('提取或定位指定会话的媒体（个人微信 `.dat`/文件/合并转发 `Rec/`/视频/语音；企微 `CacheMapping` + Cache 明文路径）')
   .option('--source <src>', '数据源: wechat | wecom | all')
   .option('-n, --limit <number>', '扫描最近多少条消息的媒体', '100')
   .option('--types <list>', '仅筛选媒体类型，如 image,file,video,voice', 'image,file,video,voice')
@@ -1276,18 +1352,28 @@ program
         outDir: targetDir,
         count: res.items.length,
         items: res.items,
+        pendingCount: res.pendingCount,
+        pending: res.pending,
       }, null, 2))
       return
     }
 
+    const sections: string[] = []
     if (res.items.length === 0) {
-      console.log(`[微信:${resolved.displayName}] 最近 ${limit} 条消息中未发现可提取本地媒体（输出目录: ${targetDir}）`)
-      return
+      sections.push(`[微信:${resolved.displayName}] 最近 ${limit} 条消息中未发现可提取本地媒体（输出目录: ${targetDir}）`)
+    } else {
+      const lines = res.items.map((it, i) =>
+        `${String(i + 1).padStart(2)}. [${it.kind}${it.fromForward ? ':转发' : ''}] ${it.name ? `${it.name} -> ` : ''}${it.path || ''}${it.transcript ? ` [原生转文字: ${it.transcript}]` : ''}${it.matchedBy ? ` (${it.matchedBy})` : ''}`,
+      )
+      sections.push(`[微信:${resolved.displayName}] 已提取 ${res.items.length} 项媒体 (${targetDir}):\n${lines.join('\n')}`)
     }
-    const lines = res.items.map((it, i) =>
-      `${String(i + 1).padStart(2)}. [${it.kind}] ${it.name ? `${it.name} -> ` : ''}${it.path || ''}${it.transcript ? ` [原生转文字: ${it.transcript}]` : ''}${it.matchedBy ? ` (${it.matchedBy})` : ''}`,
-    )
-    console.log(`[微信:${resolved.displayName}] 已提取 ${res.items.length} 项媒体 (${targetDir}):\n${lines.join('\n')}`)
+    if (res.pending.length > 0) {
+      const pLines = res.pending.map((p, i) =>
+        `${String(i + 1).padStart(2)}. [${p.sourceType === 'forward' ? '转发' : '直发'}] ${p.name}${p.size ? ` (${p.size} B)` : ''}${p.forwardTitle ? ` · 来自「${p.forwardTitle}」` : ''}`,
+      )
+      sections.push(`未落盘待下载附件 (${res.pending.length} 项，需在微信客户端点击下载落盘后即可由 wx media / wx doc 直接读取):\n${pLines.join('\n')}`)
+    }
+    console.log(sections.join('\n\n'))
   })
 
 program
@@ -1783,6 +1869,34 @@ program
   .action(async (target: string, opts) => {
     const fmt = safeParseFormat(opts.format)
     const src = resolveSource(opts.source, fmt)
+    if (globalBackend === 'protocol') {
+      await ensureConfigured(src, fmt)
+      const adapter = getActiveProtocolAdapter(fmt)
+      const items = collectSendItemsFromOpts(opts, fmt)
+      const text = items.filter((it) => it.type === 'text').map((it) => it.text || '').join('\n')
+      if (!opts.execute) {
+        console.log(JSON.stringify({
+          success: true,
+          delivery: 'dry_run',
+          backend: 'protocol',
+          target,
+          textPreview: text.slice(0, 160),
+          itemsCount: items.length,
+        }, null, 2))
+        return
+      }
+      try {
+        const res = await adapter.sendMessage(
+          { threadId: target, text },
+          { idempotencyKey: opts.idempotencyKey ? String(opts.idempotencyKey) : undefined },
+        )
+        console.log(JSON.stringify({ success: res.delivery !== 'not_delivered', ...res }, null, 2))
+        if (res.delivery === 'not_delivered') process.exit(1)
+      } catch (e: any) {
+        failAndExit('PROTOCOL_REQUEST_FAILED', String(e?.message || e), fmt)
+      }
+      return
+    }
     const via = String(opts.via || 'auto').trim().toLowerCase()
     if (!['auto', 'desktop', 'webhook'].includes(via)) {
       failAndExit('INVALID_ARGUMENT', `--via 必须是 auto / webhook / desktop，收到: ${via}`, fmt)
@@ -2220,6 +2334,8 @@ program
     }
     failAndExit('INVALID_ARGUMENT', `未知 action: ${action}（支持 list | add | remove）`, fmt)
   })
+
+registerV5Commands(program, v5Helpers)
 
 program
   .command('raw [args...]')

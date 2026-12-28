@@ -16,7 +16,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 const { parseAppMsgXml, formatAppMsg, decodeXmlEntities,
-        QUOTE_SEP, QUOTE_CLIP, TITLE_CLIP, REPLY_CLIP } =
+        QUOTE_SEP, QUOTE_CLIP, TITLE_CLIP, REPLY_CLIP,
+        FORWARD_CLIP, FORWARD_MAX_ITEMS, FORWARD_ITEM_CLIP } =
   await import('../src/core/appMsgFormat.js')
 const { clipWithMarker } = await import('../src/utils/text.js')
 
@@ -145,4 +146,27 @@ test('剪贴：刚好到限不标记，超一个字才标记', () => {
   assert.equal(clipWithMarker('abc', 3), 'abc')
   assert.equal(clipWithMarker('abcd', 3), 'abc…')
   assert.equal(clipWithMarker('', 3), '')
+})
+
+test('合并转发（type=19）常数与 Python 侧一致并展开转义 recorditem', () => {
+  assert.equal(FORWARD_CLIP, 4000)
+  assert.equal(FORWARD_MAX_ITEMS, 30)
+  assert.equal(FORWARD_ITEM_CLIP, 1000)
+
+  const xml =
+    '<msg><appmsg><title>示例群</title><type>19</type>' +
+    '<des>联系人A: 预览</des>' +
+    '<recorditem>&lt;recordinfo&gt;&lt;datalist count="2"&gt;' +
+    '&lt;dataitem datatype="1"&gt;&lt;datadesc&gt;第一条正文&lt;/datadesc&gt;' +
+    '&lt;sourcename&gt;联系人A&lt;/sourcename&gt;&lt;sourcetime&gt;2026-12-04 10:19:53&lt;/sourcetime&gt;&lt;/dataitem&gt;' +
+    '&lt;dataitem datatype="8"&gt;&lt;datatitle&gt;示例文档.docx&lt;/datatitle&gt;' +
+    '&lt;sourcename&gt;联系人A&lt;/sourcename&gt;&lt;sourcetime&gt;2026-12-04 10:19:54&lt;/sourcetime&gt;&lt;/dataitem&gt;' +
+    '&lt;/datalist&gt;&lt;/recordinfo&gt;</recorditem></appmsg></msg>'
+  const out = formatAppMsg(parseAppMsgXml(xml))
+  assert.match(out, /^\[聊天记录\] 示例群（共 2 条）/)
+  assert.match(out, /\[2026-12-04 10:19:53\] 联系人A: 第一条正文/)
+  assert.match(out, /\[2026-12-04 10:19:54\] 联系人A: \[文件\] 示例文档\.docx/)
+
+  const fallback = parseAppMsgXml('<msg><appmsg><title>示例群</title><des>预览文本</des><type>19</type></appmsg></msg>')
+  assert.equal(formatAppMsg(fallback), '[聊天记录] 示例群\n预览文本')
 })

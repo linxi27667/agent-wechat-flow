@@ -225,6 +225,57 @@ class MessageDictTests(unittest.TestCase):
         self.assertEqual(got['localType'], 47)
 
 
+class MergedForwardDisplayTests(unittest.TestCase):
+    """合并转发聊天记录（AppMsg apptype=19）全量展开、媒体标签、嵌套与不截断回归。"""
+
+    def test_escaped_recorditem_expands_text_file_and_long_body(self):
+        long_text = '这是一段超过两百字的长要求。' * 20
+        payload = (
+            '<?xml version="1.0"?><msg><appmsg><title>示例群的聊天记录</title><type>19</type>'
+            '<des>联系人A: 预览…</des>'
+            '<recorditem>&lt;recordinfo&gt;&lt;datalist count="4"&gt;'
+            '&lt;dataitem datatype="1"&gt;&lt;datadesc&gt;' + long_text + '&lt;/datadesc&gt;'
+            '&lt;sourcename&gt;联系人A&lt;/sourcename&gt;&lt;sourcetime&gt;2026-12-04 10:19:53&lt;/sourcetime&gt;&lt;/dataitem&gt;'
+            '&lt;dataitem datatype="8"&gt;&lt;datatitle&gt;示例文件.docx&lt;/datatitle&gt;'
+            '&lt;sourcename&gt;联系人A&lt;/sourcename&gt;&lt;sourcetime&gt;2026-12-04 10:19:54&lt;/sourcetime&gt;&lt;/dataitem&gt;'
+            '&lt;dataitem datatype="2"&gt;&lt;sourcename&gt;联系人A&lt;/sourcename&gt;&lt;/dataitem&gt;'
+            '&lt;dataitem datatype="5"&gt;&lt;datatitle&gt;参考页&lt;/datatitle&gt;&lt;link&gt;https://example.com&lt;/link&gt;'
+            '&lt;sourcename&gt;联系人A&lt;/sourcename&gt;&lt;/dataitem&gt;'
+            '&lt;/datalist&gt;&lt;/recordinfo&gt;</recorditem></appmsg></msg>'
+        )
+        raw = zstd(payload) if _HAVE_ZSTD else payload
+        got = nt._message_dict(row(19 * 2 ** 32 + 49, raw), {}, {}, 'wxid_me')
+        text = got['parsedContent']
+        self.assertIn('[聊天记录] 示例群的聊天记录（共 4 条）', text)
+        self.assertIn(long_text, text, '子消息超过 200 字不应被 _message_dict 截断')
+        self.assertIn('[2026-12-04 10:19:54] 联系人A: [文件] 示例文件.docx', text)
+        self.assertIn('联系人A: [图片]', text)
+        self.assertIn('[链接] 参考页 (https://example.com)', text)
+
+    def test_nested_recorditem_renders_with_indentation(self):
+        payload = (
+            '<msg><appmsg><title>外层记录</title><type>19</type>'
+            '<recorditem><recordinfo><datalist count="1">'
+            '<dataitem datatype="17"><datatitle>内层记录</datatitle><sourcename>联系人A</sourcename>'
+            '<recorditem><recordinfo><datalist count="1">'
+            '<dataitem datatype="1"><datadesc>内层正文</datadesc><sourcename>联系人B</sourcename></dataitem>'
+            '</datalist></recordinfo></recorditem></dataitem>'
+            '</datalist></recordinfo></recorditem></appmsg></msg>'
+        )
+        out = nt.non_text_display(19 * 2 ** 32 + 49, payload)
+        self.assertIn('[聊天记录] 外层记录（共 1 条）', out)
+        self.assertIn('[聊天记录] 内层记录（1条）', out)
+        self.assertIn('  联系人B: 内层正文', out)
+
+    def test_forward_without_recorditem_falls_back_to_des_then_title(self):
+        with_des = '<msg><appmsg><title>示例群</title><des>联系人A: 摘要正文</des><type>19</type></appmsg></msg>'
+        self.assertEqual(nt.non_text_display(19 * 2 ** 32 + 49, with_des), '[聊天记录] 示例群\n联系人A: 摘要正文')
+        only_title = '<msg><appmsg><title>示例群</title><type>19</type></appmsg></msg>'
+        self.assertEqual(nt.non_text_display(19 * 2 ** 32 + 49, only_title), '[聊天记录] 示例群')
+        empty = '<msg><appmsg><type>19</type></appmsg></msg>'
+        self.assertEqual(nt.non_text_display(19 * 2 ** 32 + 49, empty), '[聊天记录]')
+
+
 if __name__ == '__main__':
     unittest.main()
 

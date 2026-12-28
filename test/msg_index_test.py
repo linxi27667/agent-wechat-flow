@@ -32,6 +32,21 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(mi.extract_text(link)[1], '链接')
         self.assertEqual(mi.extract_text(record)[1], '聊天记录')
 
+    def test_chat_record_indexes_nested_dataitem_text(self):
+        record = (
+            '<msg><appmsg><title>示例群</title><des>预览只有第一条</des><type>19</type>'
+            '<recorditem>&lt;recordinfo&gt;&lt;datalist count="2"&gt;'
+            '&lt;dataitem datatype="1"&gt;&lt;datadesc&gt;预览只有第一条&lt;/datadesc&gt;'
+            '&lt;sourcename&gt;联系人A&lt;/sourcename&gt;&lt;/dataitem&gt;'
+            '&lt;dataitem datatype="8"&gt;&lt;datatitle&gt;深层附件模板.docx&lt;/datatitle&gt;'
+            '&lt;sourcename&gt;联系人B&lt;/sourcename&gt;&lt;/dataitem&gt;'
+            '&lt;/datalist&gt;&lt;/recordinfo&gt;</recorditem></appmsg></msg>'
+        )
+        text, kind = mi.extract_text(record)
+        self.assertEqual(kind, '聊天记录')
+        self.assertIn('深层附件模板.docx', text)
+        self.assertIn('联系人B', text)
+
     def test_pure_media_gets_kind_so_it_is_still_findable(self):
         # 图片没有可抽的文本，但仍要进索引：让"图片"这类词能定位到它
         for raw, want in (('<msg><img src="x"/></msg>', '图片'),

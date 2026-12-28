@@ -1,0 +1,28 @@
+{
+  "name": "@agent-wechat-flow/openclaw-extension",
+  "version": "5.0.0",
+  "description": "OpenClaw channel and 22-tool extension for agent-wechat-flow Hub (WeChat + Enterprise WeChat + opt-in protocol backend)",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "index.ts",
+    "src/",
+    "openclaw.plugin.json",
+    "tsconfig.json",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "channel": {
+      "id": "agent-wechat-flow",
+      "label": "WeChat & WeCom (agent-wechat-flow)",
+      "selectionLabel": "WeChat & WeCom (微信 / 企微双源)",
+      "order": 81
+    }
+  }
+}

@@ -38,13 +38,103 @@ from _cli import emit  # noqa: E402
 from _utils import decrypt_lock, load_config  # noqa: E402
 from _wxpaths import kvcomm_dirs  # noqa: E402
 import media_export as me  # noqa: E402
-from nt_common import derive_database_key, discover_message_shards, table_columns  # noqa: E402
+from nt_common import (  # noqa: E402
+    derive_database_key,
+    discover_message_shards,
+    extract_forward_media_entries,
+    extract_record_rec_id,
+    table_columns,
+)
 import nt_decrypt as nd  # noqa: E402
 
 
 XML_TITLE_RE = re.compile(r'<title>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?</title>', re.I)
 XML_MD5_RE = re.compile(r'\bmd5\s*=\s*["\']([0-9a-fA-F]{32})["\']', re.I)
+XML_SIZE_RE = re.compile(r'<(?:totallen|datasize)>\s*(\d+)\s*</(?:totallen|datasize)>', re.I)
 HEX32_RE = re.compile(rb'[0-9a-f]{32}')
+
+
+def _find_forward_rec_file(
+    account_dir: pathlib.Path,
+    talker_hash: str,
+    month: str,
+    rec_id: str,
+    item_idx: int,
+    filename: str,
+    hl_file_map: dict[str, pathlib.Path],
+    md5_hex: str = '',
+) -> tuple[pathlib.Path | None, str]:
+    """定位合并转发（sub=19）内嵌文件：优先 `Rec/<rec_id>/F/<idx>/`，再回退 hardlink / msg/file。"""
+    if rec_id and talker_hash:
+        if month:
+            idx_dir = account_dir / 'msg' / 'attach' / talker_hash / month / 'Rec' / rec_id / 'F' / str(item_idx)
+            if idx_dir.is_dir():
+                if filename:
+                    exact = idx_dir / filename
+                    if exact.is_file() and exact.stat().st_size > 0:
+                        return exact, 'forward_rec'
+                for cand in sorted(idx_dir.iterdir()):
+                    if cand.is_file() and not cand.name.lower().endswith(('.tmp', '.downloading')) and cand.stat().st_size > 0:
+                        return cand, 'forward_rec_dir'
+        talker_dir = account_dir / 'msg' / 'attach' / talker_hash
+        if talker_dir.is_dir():
+            for cand in sorted(talker_dir.glob(f'*/Rec/{rec_id}/F/{item_idx}/*')):
+                if cand.is_file() and not cand.name.lower().endswith(('.tmp', '.downloading')) and cand.stat().st_size > 0:
+                    return cand, 'forward_rec_scan'
+
+    if md5_hex and md5_hex in hl_file_map:
+        hl_p = hl_file_map[md5_hex]
+        if hl_p.is_file() and hl_p.stat().st_size > 0:
+            return hl_p, 'hardlink'
+
+    if filename and month:
+        mf_p = account_dir / 'msg' / 'file' / month / filename
+        if mf_p.is_file() and mf_p.stat().st_size > 0:
+            return mf_p, 'month+name'
+
+    if filename:
+        froot = account_dir / 'msg' / 'file'
+        if froot.is_dir():
+            for cand in sorted(froot.glob(f'*/{filename}')):
+                if cand.is_file() and not cand.name.lower().endswith(('.tmp', '.downloading')) and cand.stat().st_size > 0:
+                    return cand, 'file_name'
+
+    return None, ''
+
+
+def _find_forward_rec_image(
+    account_dir: pathlib.Path,
+    talker_hash: str,
+    month: str,
+    rec_id: str,
+    item_idx: int,
+    full_images: bool,
+) -> list[pathlib.Path]:
+    """定位合并转发（sub=19）内嵌图片：`Rec/<rec_id>/Img/<idx>[_t][.dat]`。"""
+    if not (rec_id and talker_hash):
+        return []
+    names = (
+        [f'{item_idx}', f'{item_idx}.dat', f'{item_idx}_t', f'{item_idx}_t.dat']
+        if full_images
+        else [f'{item_idx}_t', f'{item_idx}_t.dat', f'{item_idx}', f'{item_idx}.dat']
+    )
+    img_dirs: list[pathlib.Path] = []
+    if month:
+        d = account_dir / 'msg' / 'attach' / talker_hash / month / 'Rec' / rec_id / 'Img'
+        if d.is_dir():
+            img_dirs.append(d)
+    if not img_dirs:
+        talker_dir = account_dir / 'msg' / 'attach' / talker_hash
+        if talker_dir.is_dir():
+            img_dirs.extend(sorted(p for p in talker_dir.glob(f'*/Rec/{rec_id}/Img') if p.is_dir()))
+
+    cands: list[pathlib.Path] = []
+    for d in img_dirs:
+        for nm in names:
+            p = d / nm
+            if p.is_file() and p.stat().st_size > 0:
+                cands.append(p)
+    return cands
 
 
 def _dat_key_cache_path() -> pathlib.Path:
@@ -345,9 +435,10 @@ def main() -> int:
     media_rows.sort(key=lambda r: (r[1], r[0]), reverse=True)
     media_rows = media_rows[: max(1, int(args.limit))]
 
-    need_dat = any(r[2] == 3 for r in media_rows) and ('image' in wanted_types)
+    has_forward = any((r[2] & 0xFFFFFFFF) == 49 and (r[2] >> 32) == 19 for r in media_rows)
+    need_dat = (any(r[2] == 3 for r in media_rows) or has_forward) and ('image' in wanted_types)
     dat_keys = _load_or_calibrate_dat_keys(account_dir, wxid) if need_dat else None
-    res_file_ids = _load_resource_file_ids(account_dir, talker, key, salt, pw) if need_dat else {}
+    res_file_ids = _load_resource_file_ids(account_dir, talker, key, salt, pw) if any(r[2] == 3 for r in media_rows) and ('image' in wanted_types) else {}
     need_hardlink = any(r[2] in (3, 43) or (r[2] & 0xFFFFFFFF) == 49 for r in media_rows)
     hl_maps = _load_hardlink_maps(account_dir, key, salt, pw) if need_hardlink else {'image': {}, 'file': {}, 'video': {}}
     need_voice = any(r[2] == 34 for r in media_rows) and ('voice' in wanted_types)
@@ -365,6 +456,7 @@ def main() -> int:
             manifest = {}
 
     items: list[dict[str, object]] = []
+    pending: list[dict[str, object]] = []
     for lid, ts, lt, mc, pid in media_rows:
         rec_key = f'{lid}:{ts}'
         month = _month_str(ts)
@@ -425,6 +517,8 @@ def main() -> int:
             fname = title_m.group(1).strip() if title_m else ''
             md5_m = XML_MD5_RE.search(xml_txt or '')
             md5_hex = md5_m.group(1).lower() if md5_m else ''
+            size_m = XML_SIZE_RE.search(xml_txt or '')
+            file_size = int(size_m.group(1)) if size_m else 0
             found_file: pathlib.Path | None = None
             matched_by = ''
             if md5_hex and md5_hex in hl_maps['file']:
@@ -460,6 +554,111 @@ def main() -> int:
                     'path': str(final_path),
                     'matchedBy': matched_by,
                 })
+            elif fname:
+                pending.append({
+                    'localId': lid,
+                    'createTime': ts,
+                    'kind': 'file',
+                    'name': fname,
+                    'size': file_size,
+                    'sourceType': 'direct',
+                    'talkerHash': talker_hash,
+                    'month': month,
+                    'expectedDir': str(account_dir / 'msg' / 'file' / month) if month else str(account_dir / 'msg' / 'file'),
+                })
+
+        # 2b. Merged forward chat record (local_type appmsg subtype 19)
+        elif (lt & 0xFFFFFFFF) == 49 and (lt >> 32) == 19 and (('file' in wanted_types) or ('image' in wanted_types)):
+            xml_txt = nd._decode_content(mc)
+            rec_id = extract_record_rec_id(pid)
+            fwd = extract_forward_media_entries(xml_txt or '')
+            fwd_title = str(fwd.get('title') or '')
+            fwd_snippet = str(fwd.get('snippet') or '')
+            for entry in fwd.get('entries') or []:
+                ekind = str(entry.get('kind') or '')
+                eidx = int(entry.get('index') or 0)
+                ename = str(entry.get('name') or '').strip()
+                esize = int(entry.get('size') or 0)
+                emd5 = str(entry.get('md5') or '')
+
+                if ekind == 'file' and 'file' in wanted_types:
+                    found_file, matched_by = _find_forward_rec_file(
+                        account_dir, talker_hash, month, rec_id, eidx, ename, hl_maps['file'], emd5
+                    )
+                    if found_file and found_file.is_file():
+                        final_path = found_file
+                        if args.copy_files:
+                            fdest = out_dir / 'files' / found_file.name
+                            fdest.parent.mkdir(parents=True, exist_ok=True)
+                            if not fdest.is_file():
+                                shutil.copy2(found_file, fdest)
+                            final_path = fdest
+                        manifest[f'{rec_key}:f{eidx}'] = {
+                            'kind': 'file',
+                            'name': ename or final_path.name,
+                            'path': str(final_path),
+                        }
+                        items.append({
+                            'localId': lid,
+                            'createTime': ts,
+                            'kind': 'file',
+                            'name': ename or final_path.name,
+                            'path': str(final_path),
+                            'matchedBy': matched_by,
+                            'fromForward': True,
+                            'forwardTitle': fwd_title,
+                            'forwardIndex': eidx,
+                            'recId': rec_id,
+                        })
+                    elif ename:
+                        exp_dir = (
+                            account_dir / 'msg' / 'attach' / talker_hash / month / 'Rec' / rec_id / 'F' / str(eidx)
+                            if (rec_id and talker_hash and month)
+                            else (account_dir / 'msg' / 'file' / month if month else account_dir / 'msg' / 'file')
+                        )
+                        pending.append({
+                            'localId': lid,
+                            'createTime': ts,
+                            'kind': 'file',
+                            'name': ename,
+                            'size': esize,
+                            'sourceType': 'forward',
+                            'forwardTitle': fwd_title,
+                            'forwardSnippet': fwd_snippet,
+                            'forwardIndex': eidx,
+                            'recId': rec_id,
+                            'talkerHash': talker_hash,
+                            'month': month,
+                            'expectedDir': str(exp_dir),
+                        })
+
+                elif ekind == 'image' and 'image' in wanted_types and dat_keys and rec_id:
+                    aes_key, xor_key = dat_keys
+                    cands = _find_forward_rec_image(
+                        account_dir, talker_hash, month, rec_id, eidx, bool(args.full_images)
+                    )
+                    out_img = _decrypt_image_dat(
+                        cands,
+                        out_dir / 'images',
+                        f'{lid}_{ts}_f{eidx}',
+                        aes_key,
+                        xor_key,
+                        bool(args.full_images),
+                        ffmpeg_path,
+                    ) if cands else None
+                    if out_img:
+                        manifest[f'{rec_key}:f{eidx}'] = {'kind': 'image', 'path': str(out_img)}
+                        items.append({
+                            'localId': lid,
+                            'createTime': ts,
+                            'kind': 'image',
+                            'path': str(out_img),
+                            'matchedBy': 'forward_rec_img',
+                            'fromForward': True,
+                            'forwardTitle': fwd_title,
+                            'forwardIndex': eidx,
+                            'recId': rec_id,
+                        })
 
         # 3. Video (local_type == 43)
         elif lt == 43 and 'video' in wanted_types:
@@ -517,6 +716,8 @@ def main() -> int:
         'outDir': str(out_dir),
         'count': len(items),
         'items': items,
+        'pendingCount': len(pending),
+        'pending': pending,
         'manifestPath': str(manifest_path),
     })
     return 0

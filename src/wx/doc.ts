@@ -129,6 +129,73 @@ function collectFilesRecursive(dir: string, depth: number, out: Array<{ path: st
   }
 }
 
+export function collectWechatRecFiles(
+  attachRoot: string,
+  out: Array<{ path: string; mtimeMs: number }>,
+): void {
+  if (!existsSync(attachRoot)) return
+  let talkers
+  try {
+    talkers = readdirSync(attachRoot, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const t of talkers) {
+    if (!t.isDirectory()) continue
+    const tDir = join(attachRoot, t.name)
+    let months
+    try {
+      months = readdirSync(tDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const m of months) {
+      if (!m.isDirectory()) continue
+      const recDir = join(tDir, m.name, 'Rec')
+      if (!existsSync(recDir)) continue
+      let recIds
+      try {
+        recIds = readdirSync(recDir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const r of recIds) {
+        if (!r.isDirectory()) continue
+        const fDir = join(recDir, r.name, 'F')
+        if (!existsSync(fDir)) continue
+        let idxDirs
+        try {
+          idxDirs = readdirSync(fDir, { withFileTypes: true })
+        } catch {
+          continue
+        }
+        for (const idx of idxDirs) {
+          if (!idx.isDirectory()) continue
+          const leafDir = join(fDir, idx.name)
+          let files
+          try {
+            files = readdirSync(leafDir, { withFileTypes: true })
+          } catch {
+            continue
+          }
+          for (const f of files) {
+            if (!f.isFile()) continue
+            const low = f.name.toLowerCase()
+            if (low.endsWith('.tmp') || low.endsWith('.downloading')) continue
+            const full = join(leafDir, f.name)
+            try {
+              const st = statSync(full)
+              if (st.size > 0) out.push({ path: full, mtimeMs: st.mtimeMs })
+            } catch {
+              // ignore stat failure
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 export async function findChatDocumentByName(
   keyword: string,
   source: 'wechat' | 'wecom' | 'all',
@@ -176,6 +243,7 @@ export async function findChatDocumentByName(
         const accountRoot = join(ntDb, '..', '..', '..')
         const list: Array<{ path: string; mtimeMs: number }> = []
         collectFilesRecursive(join(accountRoot, 'msg', 'file'), 0, list)
+        collectWechatRecFiles(join(accountRoot, 'msg', 'attach'), list)
         for (const f of list) pushHit('wechat', f.path, f.mtimeMs)
       }
     } catch {

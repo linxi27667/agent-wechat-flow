@@ -16,6 +16,26 @@ export interface WxMediaItem {
   path?: string
   transcript?: string
   matchedBy?: string
+  fromForward?: boolean
+  forwardTitle?: string
+  forwardIndex?: number
+  recId?: string
+}
+
+export interface WxPendingMediaItem {
+  localId: number
+  createTime: number
+  kind: 'file'
+  name: string
+  size?: number
+  sourceType: 'direct' | 'forward'
+  forwardTitle?: string
+  forwardSnippet?: string
+  forwardIndex?: number
+  recId?: string
+  talkerHash?: string
+  month?: string
+  expectedDir: string
 }
 
 export interface WxMediaExtractResult {
@@ -24,6 +44,8 @@ export interface WxMediaExtractResult {
   outDir: string
   count: number
   items: WxMediaItem[]
+  pendingCount: number
+  pending: WxPendingMediaItem[]
   mediaMap: Record<string, MediaRecord>
   manifestPath?: string
   error?: string
@@ -64,6 +86,8 @@ export async function extractWxMedia(opts: {
     outDir?: string
     count?: number
     items?: WxMediaItem[]
+    pendingCount?: number
+    pending?: WxPendingMediaItem[]
     manifestPath?: string
     error?: string
   }
@@ -73,6 +97,7 @@ export async function extractWxMedia(opts: {
 
   const mediaMap: Record<string, MediaRecord> = {}
   const items = Array.isArray(parsed.items) ? parsed.items : []
+  const pending = Array.isArray(parsed.pending) ? parsed.pending : []
   for (const it of items) {
     if (!it.path) continue
     const recKey = `${it.localId}:${it.createTime}`
@@ -98,6 +123,8 @@ export async function extractWxMedia(opts: {
     outDir: parsed.outDir || opts.outDir,
     count: items.length,
     items,
+    pendingCount: pending.length,
+    pending,
     mediaMap,
     manifestPath: parsed.manifestPath,
   }

@@ -27,6 +27,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from _utils import load_config  # noqa: E402
+import nt_common  # noqa: E402
 import route_cards as rc  # noqa: E402
 
 MAX_TEXT_CHARS = 1500
@@ -88,9 +89,10 @@ def _until_to_epoch(value: str | None) -> int | None:
 
 
 def _clean(text: str) -> str:
-    """去掉 XML 标签，只留可读文字；转义实体还原。"""
+    """去掉 XML 标签，只留可读文字；转义实体还原并清理控制字符（如 `\\x08`）。"""
     plain = re.sub(r'<[^>]+>', ' ', str(text or ''))
-    return re.sub(r'\s+', ' ', html.unescape(plain)).strip()
+    unescaped = html.unescape(plain)
+    return nt_common.sanitize_control_chars(unescaped).replace('\n', ' ')
 
 
 COVERAGE_CACHE = os.path.join(os.path.expanduser('~'), '.weflow-cli', '.search-coverage.json')
@@ -315,47 +317,8 @@ def _blocks(text: str, tag: str):
 
 
 def parse_forward(raw: str, depth: int = 0, state: dict | None = None) -> list[dict]:
-    """合并转发：完整递归展开，任何截断都在条目上标出来。
-
-    真实结构（微信 4.x，appmsg type=19）：
-      <recorditem><recordinfo><datalist count="3">
-        <dataitem datatype="1"><datadesc>正文</datadesc><sourcename>…</sourcename>
-          <sourcetime>…</sourcetime>
-    整段是**转义**过的（`&lt;recordinfo&gt;`），条目里用 `datadesc` 而不是 `desc`。
-    嵌套转发时 dataitem 里还会再套一层 recorditem。
-
-    护栏只防两类异常：深度超过 12 层、总条目超过 2000。触发时条目带
-    `truncated` 与原因，调用方可以按需再取，不会让读者以为"就这么多"。
-    """
-    state = state if state is not None else {'nodes': 0, 'truncated': None}
-    if not raw:
-        return []
-    if depth > MAX_FORWARD_DEPTH_SAFETY:
-        state['truncated'] = state['truncated'] or 'depth'
-        return []
-    text = html.unescape(str(raw)) if '&lt;' in str(raw) else str(raw)
-    record = next(iter(_blocks(text, 'recorditem')), None)
-    if record is None:
-        return []
-    items = []
-    for item in _blocks(record, 'dataitem'):
-        if state['nodes'] >= MAX_FORWARD_NODES:
-            state['truncated'] = state['truncated'] or 'nodes'
-            break
-        state['nodes'] += 1
-        entry = {
-            'title': _tag_text(item, 'datatitle', 'title')[:200],
-            'desc': _tag_text(item, 'datadesc', 'desc', 'description')[:200],
-            'source': _tag_text(item, 'sourcename')[:60],
-            'time': _tag_text(item, 'sourcetime')[:40],
-        }
-        nested = parse_forward(item, depth + 1, state) if '<recorditem>' in html.unescape(item) else []
-        if nested:
-            entry['items'] = nested
-        if state['truncated'] and depth == 0:
-            entry['truncated'] = state['truncated']
-        if entry['title'] or entry['desc'] or nested:
-            items.append(entry)
+    """合并转发：复用 `nt_common.parse_forward_items` 递归展开，保留完整字段与截断标记。"""
+    items, _ = nt_common.parse_forward_items(raw, depth, state)
     return items
 
 
@@ -373,23 +336,28 @@ def media_kind(parsed: str) -> dict | None:
 def forward_preview(parsed: str, raw: str) -> dict | None:
     """合并转发：给出条目、来源与时间；任何截断都标出来（条目数或嵌套深度）。"""
     text = str(parsed or '')
-    is_forward = ('合并转发' in text or '&lt;recorditem&gt;' in str(raw or '')
-                  or '<recorditem>' in html.unescape(str(raw or '')))
+    raw_str = str(raw or '')
+    is_forward = ('合并转发' in text or '&lt;recorditem&gt;' in raw_str
+                  or '<recorditem>' in html.unescape(raw_str)
+                  or '<recorditem ' in html.unescape(raw_str))
     if not is_forward:
         return None
-    items = parse_forward(raw, 0)
+    items, state_trunc = nt_common.parse_forward_items(raw_str, 0)
     truncated = None
-    if len(items) > 30:
+    if len(items) > nt_common.FORWARD_MAX_ITEMS:
         truncated = 'items'
+    elif state_trunc:
+        truncated = state_trunc
     else:
         for it in items:
             if isinstance(it, dict) and it.get('truncated'):
                 truncated = it['truncated']
                 break
+    preview = nt_common.format_forward_display('', raw_str) if items else _clean(text)[:200]
     return {
-        'items': items[:30],
+        'items': items[:nt_common.FORWARD_MAX_ITEMS],
         'count': len(items),
-        'preview': text[:200],
+        'preview': preview[:400],
         'truncated': truncated,
     }
 

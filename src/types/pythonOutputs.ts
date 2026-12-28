@@ -22,7 +22,19 @@ export interface SearchMessageHit {
   snippet: string
   /** 合并转发展开时才有 */
   forward?: {
-    items: Array<{ title: string; desc: string; source: string; time: string; items?: SearchMessageHit['forward'] }>
+    items: Array<{
+      type?: string
+      datatype?: string
+      title: string
+      desc: string
+      source: string
+      time: string
+      link?: string
+      fileExt?: string
+      fileSize?: string
+      items?: SearchMessageHit['forward']
+      truncated?: string
+    }>
     count: number
     preview: string
     truncated?: string | null

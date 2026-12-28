@@ -1,4 +1,6 @@
-# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v4.5.0）
+# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v5.0.0）
+
+> **v5.0.0 双轨架构升级**：默认保持 **`--backend local` 零协议封号风险**底座（官方客户端只读快照 + 企微 4-DB WAL + 防风控桌面发送/Webhook）；同时对齐 `thisnick/agent-wechat` 的 **Hub `/v1` HTTP+SSE 守护进程（`im serve`）**、**SHA-256 分权令牌（`wx tokens`）**、**离线 Linux/macOS/Windows 官方 Profile 探测（`wx profiles`）**、**OpenClaw 22 工具双源扩展包（`packages/openclaw-extension/`）**与**可选外部 `/v1` 协议适配器（`--backend protocol`，默认禁用、不内嵌逆向协议代码、受企业策略硬锁与 `--ack-ban-risk` 双重保护）**。
 
 > 本仓库为个人独立私有项目（基于开源项目 [`zhuobichen/weflow-cli`](https://github.com/zhuobichen/weflow-cli) 与 [`TorbenXiong/wecom-archive`](https://github.com/TorbenXiong/wecom-archive) 技术规范，[MIT License](./LICENSE) / [第三方致谢](./THIRD_PARTY_NOTICES.md)）：同时支持**个人微信（`wx` / `agent-wechat`）**、**企业微信（`wecom` / `wx --source wecom`）**与**跨平台双源聚合（`im` / `--source all`）**本地只读查询及受控安全发送——**单仓零外部依赖自闭环（克隆本仓即可读+多模态+发送+读库回验，无需任何外部桥接器或 `agent-desktop.exe`）**、无 MCP 强绑定、零噪声标准输出、一键自愈（`ready`）、全维能力探针（`doctor`）、并发多群读取（`im read "群A,群B"`）、多模态提取（`--with-media` / `doc` / `voice`）、安全跳转与回复闭环（`open` / `reply` / `send` / `send-log` / `webhook`，默认 `--dry-run`、10 分钟防重、Markdown 自动分片、内置 Win32+WinRT 桌面发送 + 本地库回读四态校验）、简报/日报直推（`briefing/digest --push-webhook`）、上下文检索（`grep -C`）、实时只读流监听（`watch`）、增量 Markdown 本地镜像（`mirror`）、统计画像（`stats`）、媒体提取/定位（`media`）与 `.git` 防泄露门禁，同时保留 `wx raw` 对原版全部命令的向下兼容。
 

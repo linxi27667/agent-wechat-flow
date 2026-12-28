@@ -30,9 +30,20 @@ def index_path() -> str:
 
 
 def _strip(text: str) -> str:
+    import nt_common
     plain = re.sub(r'<[^>]+>', ' ', str(text or ''))
-    plain = re.sub(r'\s+', ' ', plain).strip()
-    return plain
+    return nt_common.sanitize_control_chars(plain).replace('\n', ' ')
+
+
+def _collect_forward_text(items: list[dict], out: list[str]) -> None:
+    for it in items:
+        for key in ('source', 'title', 'desc'):
+            val = str(it.get(key) or '').strip()
+            if val:
+                out.append(val)
+        nested = it.get('items')
+        if isinstance(nested, list) and nested:
+            _collect_forward_text(nested, out)
 
 
 def extract_text(raw) -> tuple[str, str]:
@@ -52,8 +63,20 @@ def extract_text(raw) -> tuple[str, str]:
         app_type = re.search(r'<type>(\d+)</type>', text)
         t = app_type.group(1) if app_type else ''
         kind = {'6': '文件', '19': '聊天记录', '5': '链接', '57': '引用'}.get(t, '应用消息')
-        lookup = ' '.join(x for x in (_strip(title.group(1)) if title else '',
-                                      _strip(des.group(1)) if des else '') if x)
+        parts = [x for x in (_strip(title.group(1)) if title else '',
+                             _strip(des.group(1)) if des else '') if x]
+        if t == '19':
+            items, _ = nt_common.parse_forward_items(text)
+            if items:
+                fwd_parts: list[str] = []
+                _collect_forward_text(items, fwd_parts)
+                # 合并去重保序：保留标题与全部深层子消息正文
+                seen = set(parts)
+                for fp in fwd_parts:
+                    if fp not in seen:
+                        seen.add(fp)
+                        parts.append(fp)
+        lookup = ' '.join(parts)
         if not lookup:
             lookup = _strip(text)
     elif '<img' in text:

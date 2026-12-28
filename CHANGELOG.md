@@ -18,6 +18,17 @@ purpose** - a hand-written "latest is X" is exactly the claim that goes stale he
 
 All notable user-facing changes are recorded here. This project follows [Semantic Versioning](https://semver.org/).
 
+## 5.0.0
+
+> 双轨架构深度升级：零逆向协议依赖安全底座（`--backend local` 默认）全面对齐 `thisnick/agent-wechat` 的 Hub/SSE/Tokens/Linux Profile/OpenClaw 生态，并将非官方直连协议封装为默认禁用、受策略硬锁与风险确认双重保护的外部 `/v1` 适配器（`--backend protocol`）。同时回迁合并转发（`type=19`）与 `Rec/<rec_id>` 附件解析。
+
+- **双轨后端治理与外部 `/v1` 协议适配器（`src/wx/backend.ts`、`src/wx/protocolAdapter.ts`）**：默认 `local` 零协议封号风险；`protocol` 不内嵌第三方 Rust 逆向协议代码，仅通过 HTTP/SSE 对接外部 `thisnick/agent-wechat` `/v1` API；强制经由环境变量/仓库策略（`config/protocol-policy.json`）/用户策略硬锁及 `--ack-ban-risk`（警示 2026-12-27 全网拉网风控）双重 Fail-Closed 校验，将上游 `needs_review` 映射为 `unknown/unsafe`。
+- **本地回环 Hub 守护进程与分权令牌（`src/wx/hubServer.ts`、`src/wx/tokens.ts`、`src/wx/hubEvents.ts`）**：新增 `im serve` / `wx serve`（默认 `127.0.0.1:6175`，DNS 重绑定 Host/Origin 防护）、`/v1` REST + SSE 事件流（单调游标环形缓冲、`410 event_cursor_expired`）、SHA-256 哈希分权 Token（`wxk_`）与 owner Token（`wxo_`）、`Idempotency-Key` 安全发送门禁与可选零 CDN 只读 Web 看板（`--ui`）。
+- **跨平台官方 Profile 离线探测与 Linux 口令收口（`src/wx/linuxProfile.ts`、`src/wx/ready.ts`）**：新增 `wx profiles inspect [dir]`（离线检测 Linux/macOS/Windows `xwechat_files`、`uh.dat` 版本、SQLite 明文/加密头、WAL 与 `key_info.db`）；`wx ready` 新增 `--passphrase` / `--profile-dir`，经 `WEFLOW_NT_PASSPHRASE` 环境变量校验并写入 `favPassphrase`。
+- **OpenClaw 扩展包与默认拒绝 ACL（`packages/openclaw-extension/`、`src/wx/accessControl.ts`）**：新增统一 DM/群白名单、群覆盖、@提及被动上下文采集、`@weclaw`/己方防回环、Archive 与 Owner-Private 工具门控；提供 22 工具双源 OpenClaw 插件（12 核心 + 5 可选 Archive + 5 可选 Protocol，自动服从 Hub 策略锁）。
+- **CLI v5.0 命令域（`src/wx/cliV5.ts`）**：新增 `serve`、`tokens`、`profiles`、`moments`、`fav`、`protocol`、`openclaw`；保留 `send --backend auto|builtin|external` 兼容性，同时支持全局 `--backend local|protocol --ack-ban-risk`。
+- **合并转发 `type=19` 与 `Rec/<rec_id>` 附件解析回迁**：合入 `scripts/nt_common.py`、合并转发深度展开、`Rec/<rec_id>` 文档/图片定位及未落盘 `pending` 附件清单。
+
 ## 4.5.0
 
 > 基于 `v4.2`（`f81caec`）向上演进：完整保留个人微信换机自愈与 `wx doctor` 诊断增强，合并桌面发送防风控加固（Per-Monitor V2 DPI、跨进程桌面锁、Webhook 优先）与 `v4.5` 发送可靠性底座。

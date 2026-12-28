@@ -1674,6 +1674,13 @@ def non_text_display(local_type, raw):
             if quoted:
                 body = (title + QUOTE_SEP + quoted) if title else quoted
                 return '[%s] %s' % (label, body)
+        # 合并转发聊天记录（apptype 19）：递归展开 `<recorditem>` 子消息正文（无 recorditem 时回退 `<des>`）。
+        if apptype == 19:
+            from nt_common import format_forward_display
+            des = _xml_text(block, 'des')
+            if des.lower() in ('null', 'undefined', '0'):
+                des = ''
+            return format_forward_display(title, text, des)
         # 转账/红包：正文里那一行「微信转账」没有信息量，金额才是。有金额就展示金额，
         # 没有（红包的金额不在消息体里）就只写标签，不编数字。
         if apptype in (2000, 2001):
@@ -1831,7 +1838,7 @@ def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
     # 于是"放宽了 60 字上限"仍然看不到后半段（issue #22）。正文的长度已经在
     # `non_text_display` 里由 REPLY_CLIP / QUOTE_CLIP 管住，这里不再套第二个上限。
     carries_body = (
-        (int(local_type or 0) & 0xFFFFFFFF == APPMSG_SUBTYPE and int(local_type or 0) >> 32 == 57)
+        (int(local_type or 0) & 0xFFFFFFFF == APPMSG_SUBTYPE and (int(local_type or 0) >> 32) in (19, 57))
         or (local_type == 34 and bool(voice_text))
     )
 
