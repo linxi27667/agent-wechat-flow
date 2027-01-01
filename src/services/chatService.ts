@@ -399,28 +399,33 @@ export class ChatService {
   }
 
   async listContacts(keyword?: string, limit = 200): Promise<Contact[]> {
+    return (await this.listContactsDetailed(keyword, limit)).contacts
+  }
+
+  /** Same as `listContacts`, but distinguishes read failures from a genuinely empty contact list. */
+  async listContactsDetailed(keyword?: string, limit = 200): Promise<{ contacts: Contact[]; failure?: ReadFailure }> {
     const conn = await this.connect()
-    if (!conn.success) return []
+    if (!conn.success) return { contacts: [], failure: connectFailure(conn.error) }
 
     let contacts: Contact[] = []
 
     if (this.ntCore) {
       const result = await this.ntCore.getContacts(keyword, limit)
-      if (!result.success || !result.contacts) return []
+      if (!result.success || !result.contacts) return { contacts: [], failure: classifyReadError(result.error) }
       contacts = result.contacts
     } else if (this.activeVersion === '4.x') {
       if (this.useRawSqlite4x) {
         const result = await sqlcipherCore.getContacts()
-        if (!result.success || !result.contacts) return []
+        if (!result.success || !result.contacts) return { contacts: [], failure: classifyReadError(result.error) }
         contacts = result.contacts
       } else {
         const result = await wcdbCore.getContactsCompact()
-        if (!result.success || !result.contacts) return []
+        if (!result.success || !result.contacts) return { contacts: [], failure: classifyReadError(result.error) }
         contacts = result.contacts
       }
     } else if (this.activeVersion === '3.x') {
       const result = await sqlcipherCore.getContacts()
-      if (!result.success || !result.contacts) return []
+      if (!result.success || !result.contacts) return { contacts: [], failure: classifyReadError(result.error) }
       contacts = result.contacts
     }
 
@@ -434,7 +439,7 @@ export class ChatService {
       )
     }
 
-    return contacts.slice(0, limit)
+    return { contacts: contacts.slice(0, limit) }
   }
 
   disconnect(): void {

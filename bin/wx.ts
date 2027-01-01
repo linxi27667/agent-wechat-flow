@@ -417,7 +417,7 @@ program
   .name(defaultSrc === 'wecom' ? 'wecom' : (defaultSrc === 'all' ? 'im' : 'wx'))
   .description('AI-Native CLI-First 微信与企业微信读写一体引擎（支持 local 安全底座 + opt-in protocol 适配器 + Hub/OpenClaw）')
   .option('--source <src>', '数据源: wechat | wecom | all', defaultSrc)
-  .version('5.0.0')
+  .version('5.1.0')
 
 program
   .command('doctor')
@@ -2244,6 +2244,9 @@ program
     const src = resolveSource(opts.source, fmt)
     if (opts.recoverInterrupted) {
       const rec = reconcileInterruptedSends()
+      if (rec.unreadable) {
+        failAndExit('LEDGER_UNREADABLE', '发送台账无法读取，无法回收中断记录，请先核查损坏台账备份', fmt)
+      }
       if (fmt === 'json') {
         console.log(JSON.stringify({ success: true, ...rec }, null, 2))
       } else {

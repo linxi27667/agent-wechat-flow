@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { getProcessStartApproxMs, isProcessAlive } from './sendStore.js'
 
@@ -91,7 +91,9 @@ function loadWinMutexBindings(): WinMutexBindings | null {
 function resolveMutexCandidates(lockPath: string): string[] {
   const defaultPath = resolve(defaultDesktopLockPath()).toLowerCase()
   const targetPath = resolve(lockPath).toLowerCase()
-  if (targetPath === defaultPath) {
+  const tmpRoot = resolve(tmpdir()).toLowerCase()
+  const inTempDir = targetPath.startsWith(tmpRoot.endsWith('\\') || tmpRoot.endsWith('/') ? tmpRoot : `${tmpRoot}${process.platform === 'win32' ? '\\' : '/'}`)
+  if (targetPath === defaultPath && !inTempDir) {
     return [GLOBAL_DESKTOP_MUTEX_NAME, LOCAL_DESKTOP_MUTEX_NAME]
   }
   const tag = createHash('sha256').update(targetPath).digest('hex').slice(0, 8)

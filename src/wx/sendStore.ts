@@ -221,19 +221,81 @@ export function defaultConfirmPolicyPath(): string {
   return join(localAppData, 'agent-wechat-flow', 'confirm-policy.json')
 }
 
+const POLICY_UNREADABLE_REASON = '本机必审规则文件无法读取或格式有误，已按需复核处理'
+
+function readConfirmPolicy(path: string): Record<string, any> | 'unreadable' {
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'unreadable'
+    if (raw.always_confirm_targets !== undefined && !Array.isArray(raw.always_confirm_targets)) return 'unreadable'
+    return raw
+  } catch {
+    return 'unreadable'
+  }
+}
+
+export interface SensitiveContentRule {
+  label: string
+  terms: string[]
+  reason?: string
+}
+
+/**
+ * Evaluate user-configured `sensitive_content` rules in confirm-policy.json against target,
+ * texts, attachment filenames, and `@` mentions. Fails closed if the policy file or rules are malformed.
+ */
+export function checkSensitiveContentPolicy(input: {
+  target: string
+  displayName: string
+  texts: string[]
+  fileNames?: string[]
+  mentions?: string[]
+  policyPath?: string
+  extraRules?: SensitiveContentRule[]
+}): { required: boolean; reason?: string; unreadable?: boolean } {
+  const p = input.policyPath || defaultConfirmPolicyPath()
+  let rules: unknown = []
+  if (existsSync(p)) {
+    const raw = readConfirmPolicy(p)
+    if (raw === 'unreadable') return { required: true, reason: POLICY_UNREADABLE_REASON, unreadable: true }
+    if (raw.sensitive_content !== undefined) rules = raw.sensitive_content
+  }
+  if (!Array.isArray(rules)) {
+    return { required: true, reason: '本机敏感内容规则格式有误，按需复核处理', unreadable: true }
+  }
+  const allRules = [...(input.extraRules || []), ...rules] as Array<Partial<SensitiveContentRule> | null>
+  if (allRules.length === 0) return { required: false }
+  const norm = (v: unknown) => String(v ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, '')
+  const hay = [
+    input.target,
+    input.displayName,
+    ...input.texts,
+    ...(input.fileNames || []),
+    ...(input.mentions || []),
+  ].map(norm)
+  for (const rule of allRules) {
+    if (!rule || typeof rule !== 'object' || !Array.isArray(rule.terms)) {
+      return { required: true, reason: '本机敏感内容规则格式有误，按需复核处理', unreadable: true }
+    }
+    for (const term of rule.terms) {
+      const t = norm(term)
+      if (t && hay.some((h) => h.includes(t))) {
+        return { required: true, reason: String(rule.reason || rule.label || '命中敏感内容规则') }
+      }
+    }
+  }
+  return { required: false }
+}
+
 export function checkMandatoryConfirmPolicy(input: {
   target: string
   displayName: string
   policyPath?: string
-}): { required: boolean; reason?: string } {
+}): { required: boolean; reason?: string; unreadable?: boolean } {
   const p = input.policyPath || defaultConfirmPolicyPath()
   if (!existsSync(p)) return { required: false }
-  let raw: any
-  try {
-    raw = JSON.parse(readFileSync(p, 'utf8'))
-  } catch {
-    return { required: false }
-  }
+  const raw = readConfirmPolicy(p)
+  if (raw === 'unreadable') return { required: true, reason: POLICY_UNREADABLE_REASON, unreadable: true }
   const entries = raw && typeof raw === 'object' && Array.isArray(raw.always_confirm_targets)
     ? raw.always_confirm_targets
     : []

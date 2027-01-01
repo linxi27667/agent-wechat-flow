@@ -5,6 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { removeDirQuietly, removeFileQuietly } from '../utils/quietFs.js'
+import { maskSecrets } from './safety.js'
 import { acquireStateLock } from './sendStore.js'
 import type { SendDeliveryState, SendItem, SendItemResult, SendRetrySafety } from './send.js'
 
@@ -329,6 +330,7 @@ internal static class Program {
   private const byte VK_ESCAPE = 0x1B;
   private const int VK_LBUTTON = 0x01;
   private const int VK_RBUTTON = 0x02;
+  private const int VK_CAPITAL = 0x14;
 
   private static string JsonEscape(string s) {
     if (s == null) return "";
@@ -1083,12 +1085,37 @@ internal static class Program {
     }
   }
 
+  private static bool EvaluateHumanModifierOrCapsDown(
+    short lbtnState,
+    short rbtnState,
+    short ctrlState,
+    short shiftState,
+    short altState,
+    short capsState
+  ) {
+    // Only check high-order bit (0x8000 = physically held down right now).
+    // Never check low-order bit (0x0001 = Caps Lock toggle LED ON).
+    return (lbtnState & 0x8000) != 0
+      || (rbtnState & 0x8000) != 0
+      || (ctrlState & 0x8000) != 0
+      || (shiftState & 0x8000) != 0
+      || (altState & 0x8000) != 0
+      || (capsState & 0x8000) != 0;
+  }
+
+  private static bool ShouldTreatCapsReleaseGraceAsHuman(long nowMs, long capsReleaseGraceUntilMs) {
+    return capsReleaseGraceUntilMs > 0 && nowMs < capsReleaseGraceUntilMs;
+  }
+
   private static bool IsModifierOrButtonDown() {
-    return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0
-      || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0
-      || (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0
-      || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0
-      || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    return EvaluateHumanModifierOrCapsDown(
+      GetAsyncKeyState(VK_LBUTTON),
+      GetAsyncKeyState(VK_RBUTTON),
+      GetAsyncKeyState(VK_CONTROL),
+      GetAsyncKeyState(VK_SHIFT),
+      GetAsyncKeyState(VK_MENU),
+      GetAsyncKeyState(VK_CAPITAL)
+    );
   }
 
   private static uint GetIdleMs() {
@@ -1106,17 +1133,28 @@ internal static class Program {
     POINT p0;
     GetCursorPos(out p0);
     long quietStart = sw.ElapsedMilliseconds;
+    bool capsWasDown = (GetAsyncKeyState(VK_CAPITAL) & 0x8000) != 0;
+    long capsReleaseGraceUntilMs = 0;
     while (sw.ElapsedMilliseconds < limit) {
+      long nowMs = sw.ElapsedMilliseconds;
       POINT pNow;
       GetCursorPos(out pNow);
       bool moving = Math.Abs(pNow.X - p0.X) > 6 || Math.Abs(pNow.Y - p0.Y) > 6;
+      bool capsDown = (GetAsyncKeyState(VK_CAPITAL) & 0x8000) != 0;
+      if (capsDown) {
+        capsWasDown = true;
+      } else if (capsWasDown) {
+        capsWasDown = false;
+        capsReleaseGraceUntilMs = nowMs + 1200;
+      }
+      bool capsInGrace = ShouldTreatCapsReleaseGraceAsHuman(nowMs, capsReleaseGraceUntilMs);
       bool inputDown = IsModifierOrButtonDown();
       uint idleMs = GetIdleMs();
       bool recentInput = idleMs < (uint)Math.Min(clampedGuard, 220);
-      if (moving || inputDown || recentInput) {
+      if (moving || inputDown || capsInGrace || recentInput) {
         p0 = pNow;
-        quietStart = sw.ElapsedMilliseconds;
-      } else if (sw.ElapsedMilliseconds - quietStart >= Math.Min(clampedGuard, 260)) {
+        quietStart = nowMs;
+      } else if (nowMs - quietStart >= Math.Min(clampedGuard, 260)) {
         return;
       }
       int slice = (int)Math.Min(55, Math.Max(15, limit - sw.ElapsedMilliseconds));
@@ -1126,8 +1164,9 @@ internal static class Program {
     POINT pEnd;
     GetCursorPos(out pEnd);
     bool endMoving = Math.Abs(pEnd.X - p0.X) > 6 || Math.Abs(pEnd.Y - p0.Y) > 6;
-    if (endMoving || IsModifierOrButtonDown()) {
-      throw new HumanActivityException("检测到用户正在操作键鼠，已礼让中止发送");
+    bool endCapsGrace = ShouldTreatCapsReleaseGraceAsHuman(sw.ElapsedMilliseconds, capsReleaseGraceUntilMs);
+    if (endMoving || IsModifierOrButtonDown() || endCapsGrace) {
+      throw new HumanActivityException("检测到用户正在操作键鼠或按住 Caps Lock 语音输入，已礼让中止发送");
     }
   }
 
@@ -1683,9 +1722,17 @@ internal static class Program {
           if (currentItemIndex > dispatchedIndex) dispatchedIndex = currentItemIndex;
         } else if (op == "KEY") {
           if (parts.Length < 2) throw new ArgumentException("KEY missing combo");
+          string combo = parts[1].Trim().ToLowerInvariant();
+          if ((combo == "ctrl+v" || combo == "return" || combo == "enter" || combo == "ctrl+return" || combo == "ctrl+enter") && IsModifierOrButtonDown()) {
+            throw new HumanActivityException("按键前检测到用户按住键鼠或 Caps Lock，已安全中止");
+          }
           SendKeyCombo(parts[1], true);
         } else if (op == "KEY_HUMAN") {
           if (parts.Length < 2) throw new ArgumentException("KEY_HUMAN missing combo");
+          string combo = parts[1].Trim().ToLowerInvariant();
+          if ((combo == "ctrl+v" || combo == "return" || combo == "enter" || combo == "ctrl+return" || combo == "ctrl+enter") && IsModifierOrButtonDown()) {
+            throw new HumanActivityException("按键前检测到用户按住键鼠或 Caps Lock，已安全中止");
+          }
           bool humanized = parts.Length <= 2 || parts[2] != "0";
           SendKeyCombo(parts[1], humanized);
         } else if (op == "WAIT") {
@@ -1755,6 +1802,21 @@ internal static class Program {
     }
   }
 
+  private static int RunSelfTest() {
+    int passed = 0;
+    // Caps Lock physical-hold voice-input guard (high-order bit 0x8000 only; toggle LED 0x0001 must NOT trigger) & post-release grace window
+    if (EvaluateHumanModifierOrCapsDown(0, 0, 0, 0, 0, 0)) return 1;
+    if (EvaluateHumanModifierOrCapsDown(0, 0, 0, 0, 0, 0x0001)) return 1;
+    if (!EvaluateHumanModifierOrCapsDown(0, 0, 0, 0, 0, unchecked((short)0x8000))) return 1;
+    if (!EvaluateHumanModifierOrCapsDown(0, 0, 0, 0, 0, unchecked((short)0x8001))) return 1;
+    if (!EvaluateHumanModifierOrCapsDown(0, 0, unchecked((short)0x8000), 0, 0, 0)) return 1;
+    if (!ShouldTreatCapsReleaseGraceAsHuman(1000, 2200)) return 1;
+    if (ShouldTreatCapsReleaseGraceAsHuman(2200, 2200) || ShouldTreatCapsReleaseGraceAsHuman(1000, 0)) return 1;
+    passed += 7;
+    Console.Out.WriteLine("{\"ok\":true,\"passed\":" + passed.ToString(CultureInfo.InvariantCulture) + "}");
+    return 0;
+  }
+
   [STAThread]
   public static int Main(string[] args) {
     Console.OutputEncoding = new UTF8Encoding(false);
@@ -1765,6 +1827,7 @@ internal static class Program {
     }
     try {
       string sub = args[0];
+      if (sub == "self-test") return RunSelfTest();
       if (sub == "env") return RunEnv();
       if (sub == "list-windows") return RunListWindows(args.Length >= 2 ? args[1] : "");
       if (sub == "focus") return RunFocus(args[1], args.Length >= 3 ? args[2] : "0");
@@ -2251,6 +2314,280 @@ export interface OcrMatchHit {
   distance: number
   imageRect: { x: number; y: number; width: number; height: number }
   center: { x: number; y: number }
+  engine?: 'winrt' | 'rapidocr'
+  matchKind?: 'exact' | 'truncated_prefix' | 'substring' | 'fuzzy'
+  section?: 'dm' | 'group' | 'unknown'
+}
+
+/** Short-query comparison key: NFKC + lowercase + letters/digits/CJK only. */
+export function shortQueryCompareKey(raw: string): string {
+  return String(raw || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+}
+
+const BLOCKED_SINGLE_CHAR_GLITCH_RE = /[0-9０-９一二三四五六七八九十百千万零〇甲乙丙丁戊己庚辛壬癸_\-—–·•‧・/\\|.,，。:：;；()（）\[\]【】]/u
+const WECOM_BADGE_SUFFIX_RE = /(?:\s*[(（\[【]\s*\d+\s*[)）\]】]|\s*(?:内部|外部|全员|部门|企业|···|\.\.\.))+$/g
+
+function foldDropdownKey(raw: string): string {
+  const stem = normalizeOcrText(raw || '').replace(WECOM_BADGE_SUFFIX_RE, '').trim()
+  return canonicalOcrKey(stem).replace(/[·•‧・—–−]/g, '-')
+}
+
+function isReliableShortQueryPrefix(text: string): boolean {
+  if (!/^[A-Za-z0-9\u4e00-\u9fff]+$/.test(text)) return false
+  if (/^\d+$/.test(text)) return false
+  if (/\d[年月日号]|\d{6,}|(?:^|\D)(?:19|20)\d{2}(?:\D|$)/.test(text)) return false
+  const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length
+  const latin = (text.match(/[A-Za-z]/g) || []).length
+  if (cjk < 2 && latin < 3) return false
+  if (detectRiskControlSignal(text).triggered) return false
+  return true
+}
+
+export interface ShortQueryCatalogInput {
+  sessionName: string
+  isGroup: boolean
+  catalogComplete: boolean
+  catalogUnique?: boolean
+  catalogTruncated?: boolean
+  rivalNames: string[]
+}
+
+/**
+ * Derive a short contiguous distinguishing substring (4..10 chars) for long group search input
+ * when a complete, verified, unique catalog is available. Returns null whenever collision safety
+ * cannot be proven (caller falls back to full sessionName).
+ */
+export function deriveWecomGroupShortQuery(opts: ShortQueryCatalogInput): string | null {
+  const primary = String(opts.sessionName || '').trim()
+  if (!primary || !opts.isGroup || !opts.catalogComplete) return null
+  if (opts.catalogUnique === false || opts.catalogTruncated === true) return null
+  const primaryKey = shortQueryCompareKey(primary)
+  if (!primaryKey || /^\p{N}+$/u.test(primaryKey)) return null
+  if (!Array.isArray(opts.rivalNames) || opts.rivalNames.length === 0) return null
+
+  const rivals: string[] = []
+  for (const name of opts.rivalNames) {
+    const trimmed = String(name || '').trim()
+    if (!trimmed) return null
+    const rk = shortQueryCompareKey(trimmed)
+    if (!rk) continue
+    if (rk === primaryKey) return null
+    rivals.push(rk)
+  }
+  if (rivals.length === 0) return null
+
+  const validLen = Array.from(primaryKey).length
+  const hasPunct = /[^\p{L}\p{N}\s]/u.test(primary)
+  if (!(validLen >= 9 || (validLen >= 6 && hasPunct))) return null
+
+  const primaryLen = Array.from(primary).length
+  for (const seg of primary.match(/[\p{L}\p{N}]+/gu) || []) {
+    const chars = Array.from(seg)
+    for (let len = 4; len <= Math.min(10, chars.length); len++) {
+      const cand = chars.slice(0, len).join('')
+      if (len >= primaryLen || !isReliableShortQueryPrefix(cand)) continue
+      const key = shortQueryCompareKey(cand)
+      if (!key || key.length >= primaryKey.length || !primaryKey.includes(key)) continue
+      if (rivals.some((rk) => rk.includes(key))) continue
+      return cand
+    }
+  }
+  return null
+}
+
+/**
+ * Only retry full-name search after a short-query miss when zero candidates were clicked,
+ * zero candidates matched, no risk signal fired, and no terminal conflict occurred.
+ */
+export function canRetryFullNameAfterShortQuery(outcome: {
+  matched?: boolean
+  clicked?: boolean
+  candidateCount?: number
+  riskSignal?: boolean
+  terminalReason?: string
+}): boolean {
+  return (
+    !outcome.matched &&
+    !outcome.clicked &&
+    (outcome.candidateCount ?? 0) === 0 &&
+    !outcome.riskSignal &&
+    !outcome.terminalReason
+  )
+}
+
+export interface DropdownMergeOptions {
+  targetName: string
+  chatKind?: 'dm' | 'group' | 'unknown'
+  catalogComplete?: boolean
+  catalogUnique?: boolean
+  rivalNames?: string[]
+  strictExactGroupOnly?: boolean
+}
+
+/**
+ * Guarded single-character OCR glitch compatibility between two OCR engines on the same dropdown row.
+ * Accepts ONLY one exact (distance=0) + one fuzzy (distance=1) reading when section matches, the
+ * differing character is not a digit/ordinal/separator, and no rival in the complete catalog collides
+ * directly or positionally with the fuzzy reading. Always navigation-only (never authorizes submit).
+ */
+export function isCompatibleExactPlusSingleCharGlitch(
+  a: OcrMatchHit,
+  b: OcrMatchHit,
+  opts: DropdownMergeOptions,
+): boolean {
+  if (opts.strictExactGroupOnly) return false
+  const aExact = a.matchKind === 'exact' && a.distance === 0
+  const bExact = b.matchKind === 'exact' && b.distance === 0
+  const aFuzzy1 = a.matchKind === 'fuzzy' && a.distance === 1
+  const bFuzzy1 = b.matchKind === 'fuzzy' && b.distance === 1
+  if (!((aExact && bFuzzy1) || (bExact && aFuzzy1))) return false
+
+  const exactHit = aExact ? a : b
+  const fuzzyHit = aExact ? b : a
+  const chatKind = opts.chatKind || 'unknown'
+  if (chatKind === 'dm' || chatKind === 'group') {
+    if (exactHit.section && exactHit.section !== chatKind) return false
+    if (fuzzyHit.section && fuzzyHit.section !== 'unknown' && fuzzyHit.section !== chatKind) return false
+  } else if (
+    exactHit.section &&
+    fuzzyHit.section &&
+    exactHit.section !== 'unknown' &&
+    fuzzyHit.section !== 'unknown' &&
+    exactHit.section !== fuzzyHit.section
+  ) {
+    return false
+  }
+
+  const targetKey = foldDropdownKey(opts.targetName)
+  const exactKey = foldDropdownKey(exactHit.matchedText || exactHit.lineText)
+  const fuzzyKey = foldDropdownKey(fuzzyHit.matchedText || fuzzyHit.lineText)
+  if (!targetKey || !exactKey || !fuzzyKey || exactKey !== targetKey) return false
+
+  const exactChars = Array.from(exactKey)
+  const fuzzyChars = Array.from(fuzzyKey)
+  const lenDiff = Math.abs(exactChars.length - fuzzyChars.length)
+  if (lenDiff > 1) return false
+
+  let diffKind: 'sub' | 'insdel' = 'sub'
+  let diffPos = -1
+  if (lenDiff === 0) {
+    if (exactChars.length < 3) return false
+    let diffs = 0
+    for (let i = 0; i < exactChars.length; i++) {
+      if (exactChars[i] !== fuzzyChars[i]) {
+        diffs += 1
+        diffPos = i
+        if (diffs > 1) return false
+      }
+    }
+    if (diffs !== 1 || diffPos < 0) return false
+    if (
+      BLOCKED_SINGLE_CHAR_GLITCH_RE.test(exactChars[diffPos]) ||
+      BLOCKED_SINGLE_CHAR_GLITCH_RE.test(fuzzyChars[diffPos])
+    ) {
+      return false
+    }
+  } else {
+    diffKind = 'insdel'
+    const shorter = exactChars.length < fuzzyChars.length ? exactChars : fuzzyChars
+    const longer = exactChars.length < fuzzyChars.length ? fuzzyChars : exactChars
+    if (shorter.length < 6) return false
+    let i = 0
+    let j = 0
+    let extraChar = ''
+    let diffs = 0
+    while (i < shorter.length && j < longer.length) {
+      if (shorter[i] === longer[j]) {
+        i += 1
+        j += 1
+      } else {
+        diffs += 1
+        if (diffs > 1) return false
+        extraChar = longer[j]
+        j += 1
+      }
+    }
+    if (j < longer.length) {
+      extraChar = longer[j]
+      diffs += 1
+    }
+    if (diffs !== 1 || BLOCKED_SINGLE_CHAR_GLITCH_RE.test(extraChar)) return false
+  }
+
+  // Without a complete catalog, only permit >= 8-char single-char substitution (fail closed on short names).
+  if (!opts.catalogComplete) {
+    return diffKind === 'sub' && exactChars.length >= 8
+  }
+  if (opts.catalogUnique === false) return false
+
+  const rivalKeys = (opts.rivalNames || []).map((r) => foldDropdownKey(r)).filter(Boolean)
+  for (const rk of rivalKeys) {
+    if (rk === targetKey || rk === fuzzyKey) return false
+    if (diffKind === 'sub') {
+      const rChars = Array.from(rk)
+      if (rChars.length === exactChars.length) {
+        let sameOther = true
+        for (let i = 0; i < exactChars.length; i++) {
+          if (i !== diffPos && rChars[i] !== exactChars[i]) {
+            sameOther = false
+            break
+          }
+        }
+        if (sameOther) return false
+      }
+    }
+  }
+  return true
+}
+
+export function mergeDropdownOcrCandidates(
+  candidates: OcrMatchHit[],
+  opts: DropdownMergeOptions,
+): {
+  selected: OcrMatchHit | null
+  conflict: boolean
+  canAuthorizeSubmit: false
+  reasonCode: 'OK_UNIQUE_EXACT' | 'DUAL_ENGINE_ROW_CONFLICT' | 'MULTIPLE_CANDIDATES' | 'NO_EXACT_CANDIDATE'
+} {
+  const isSameRow = (a: OcrMatchHit, b: OcrMatchHit) => Math.abs(a.imageRect.y - b.imageRect.y) <= 14
+  const textsCompatible = (a: OcrMatchHit, b: OcrMatchHit) => {
+    const ka = foldDropdownKey(a.matchedText || a.lineText)
+    const kb = foldDropdownKey(b.matchedText || b.lineText)
+    if (ka && kb && ka === kb) return true
+    return isCompatibleExactPlusSingleCharGlitch(a, b, opts)
+  }
+
+  const deduped: OcrMatchHit[] = []
+  for (const cand of candidates) {
+    const existingIdx = deduped.findIndex((d) => isSameRow(d, cand))
+    if (existingIdx < 0) {
+      deduped.push(cand)
+      continue
+    }
+    const existing = deduped[existingIdx]
+    if (existing.engine && cand.engine && existing.engine !== cand.engine && !textsCompatible(existing, cand)) {
+      return {
+        selected: null,
+        conflict: true,
+        canAuthorizeSubmit: false,
+        reasonCode: 'DUAL_ENGINE_ROW_CONFLICT',
+      }
+    }
+    const rank = (k?: OcrMatchHit['matchKind']) =>
+      k === 'exact' ? 0 : k === 'truncated_prefix' ? 1 : k === 'substring' ? 2 : 3
+    if (rank(cand.matchKind) < rank(existing.matchKind) || (rank(cand.matchKind) === rank(existing.matchKind) && cand.distance < existing.distance)) {
+      deduped[existingIdx] = cand
+    }
+  }
+
+  const exacts = deduped.filter((c) => c.matchKind === 'exact' || c.distance === 0)
+  if (exacts.length === 1) {
+    return { selected: exacts[0], conflict: false, canAuthorizeSubmit: false, reasonCode: 'OK_UNIQUE_EXACT' }
+  }
+  if (exacts.length > 1) {
+    return { selected: null, conflict: true, canAuthorizeSubmit: false, reasonCode: 'MULTIPLE_CANDIDATES' }
+  }
+  return { selected: null, conflict: false, canAuthorizeSubmit: false, reasonCode: 'NO_EXACT_CANDIDATE' }
 }
 
 function computeLineClickRect(line: OcrLine): { x: number; y: number; width: number; height: number } {
@@ -2819,17 +3156,19 @@ function buildBatchItemResults(
   errMsg?: string,
 ): SendItemResult[] {
   return items.map((it, idx) => {
-    const label = it.type === 'text' ? (it.text || '').replace(/\s+/g, ' ').trim().slice(0, 32) : basename(it.path || it.type)
+    const label = it.type === 'text' ? maskSecrets(it.text || '').replace(/\s+/g, ' ').trim().slice(0, 32) : basename(it.path || it.type)
+    const fileName = it.type === 'file' && it.path ? basename(it.path) : undefined
+    const fileExtra = fileName ? { fileName } : {}
     if (idx < completedItems) {
-      return { index: idx, type: it.type, label, status: 'executed_unverified' as const }
+      return { index: idx, type: it.type, label, ...fileExtra, status: 'executed_unverified' as const }
     }
     if (!ok && idx === dispatchedIndex) {
-      return { index: idx, type: it.type, label, status: 'pending_verify' as const, detail: errMsg }
+      return { index: idx, type: it.type, label, ...fileExtra, status: 'pending_verify' as const, detail: errMsg }
     }
     if (!ok) {
-      return { index: idx, type: it.type, label, status: 'not_attempted' as const }
+      return { index: idx, type: it.type, label, ...fileExtra, status: 'not_attempted' as const }
     }
-    return { index: idx, type: it.type, label, status: 'executed_unverified' as const }
+    return { index: idx, type: it.type, label, ...fileExtra, status: 'executed_unverified' as const }
   })
 }
 

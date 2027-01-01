@@ -226,3 +226,21 @@ test('ct=573 detail_list 卡片、wwcdn 图标过滤与 ct=123 多图片/fileId 
   assert.equal(decoded123.fileIds?.length, 1)
   assert.deepEqual(decoded123.mediaFileNames, ['现场图1.png', '现场图2.png'])
 })
+
+test('decodeWecomMessagePayload 解码企微富文本 kind=5 @成员段并对齐回读格式', () => {
+  // kind=5 (@member): field1=5, field2={ field1=userId, field2=displayName }
+  const atWithoutPrefix = fieldBytes(1, concatBytes(
+    fieldInt(1, 5),
+    fieldBytes(2, concatBytes(fieldInt(1, 1688850000000123n), fieldBytes(2, Buffer.from('陈工 ', 'utf8')))),
+  ))
+  const atWithPrefix = fieldBytes(1, concatBytes(
+    fieldInt(1, 5),
+    fieldBytes(2, concatBytes(fieldInt(1, 1688850000000456n), fieldBytes(2, Buffer.from('@林经理 ', 'utf8')))),
+  ))
+  const bodySeg = fieldBytes(1, concatBytes(
+    fieldInt(1, 0),
+    fieldBytes(2, fieldBytes(1, Buffer.from('请确认最终方案', 'utf8'))),
+  ))
+  const decoded = decodeWecomMessagePayload(2, concatBytes(atWithoutPrefix, atWithPrefix, bodySeg))
+  assert.equal(decoded.text, '@陈工 @林经理 请确认最终方案')
+})

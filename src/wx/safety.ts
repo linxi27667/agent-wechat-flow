@@ -54,3 +54,20 @@ export function writeSafeOutputFile(
   writeFileSync(abs, content, 'utf8')
   return abs
 }
+
+const SECRET_RULES: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  /(?:密码|口令|验证码|密钥|passw(?:or)?d|\bpwd\b|\b[AS]K\b(?=\s*[:：=])|passphrase|secret|token|api[_-]?key|cookie|\bPIN\b)\s*(?:是|为|is)?\s*[:：=]?\s*[^\s,，。;；]{3,}/gi,
+  /\b(?:sk|ghp|gho|ghs|glpat|xox[abprs]|AKIA)[-_]?[A-Za-z0-9_-]{12,}/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?/g,
+  /\b(?=[A-Za-z0-9+/]*\d)(?=[A-Za-z0-9+/]*[A-Za-z])[A-Za-z0-9+/]{32,}={0,2}/g,
+  /([?&](?:key|token|secret|sig|signature|access_token)=)[^&\s]+/gi,
+]
+
+/**
+ * Mask obvious secrets/tokens/credentials in labels, summaries, ledgers, and error strings.
+ * Outbound message bodies themselves are never mutated by this helper.
+ */
+export function maskSecrets(text: string): string {
+  return SECRET_RULES.reduce((s, re) => s.replace(re, '[凭据已隐藏]'), String(text || ''))
+}

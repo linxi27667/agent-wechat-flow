@@ -1,4 +1,11 @@
-# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v5.0.0）
+# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v5.1.0）
+
+> **v5.1.0 发送可靠性与防误发全面加固**：
+> - **企微 `@成员` 段解码与批量 `@` 校验**：`decodeWecomRichSegments` 完整解码 `kind=5` `@成员` 段，与群成员名单消歧、去重摘要绑定及双端读库回验对齐；
+> - **文件 / 图片 / 撤回严口径回读**：文件支持 `[文件] 名称` / `[文件: 名称]` + 字节大小严格核对，剔除引用/链接伪装；表情贴纸绝不误证静态图片，撤回消息不充当送达证据且撤回/取消后保留原草稿；多图冲突（`newImages > wantImages`）拒绝自动判真；
+> - **中断台账 fail-closed 护栏**：损坏或不可读发送台账返回 `LEDGER_UNREADABLE`，绝不猜状态或静默清空；`confirm-policy.json` 及可选 `sensitive_content` 规则不可读时默认强制复核；
+> - **Caps Lock 语音按住防打断与单字/短词冲突守卫**：内置 Win32 Helper 严格按高位键态 `0x8000`（不误判大写指示灯 `0x0001`）+ 1200ms 释放保护窗退让人工按住 Caps Lock 语音输入；下拉候选双引擎单字容错禁止数字/序数/分隔符及同位竞品撞车，长群名短查仅在完整唯一目录可证无撞车时启用；
+> - **凭据脱敏与按条数加权频控**：`maskSecrets` 统一脱敏日志、错误与台账摘要中的密钥/口令/Token/JWT；频控按批次实际条数累加计数。
 
 > **v5.0.0 双轨架构升级**：默认保持 **`--backend local` 零协议封号风险**底座（官方客户端只读快照 + 企微 4-DB WAL + 防风控桌面发送/Webhook）；同时对齐 `thisnick/agent-wechat` 的 **Hub `/v1` HTTP+SSE 守护进程（`im serve`）**、**SHA-256 分权令牌（`wx tokens`）**、**离线 Linux/macOS/Windows 官方 Profile 探测（`wx profiles`）**、**OpenClaw 22 工具双源扩展包（`packages/openclaw-extension/`）**与**可选外部 `/v1` 协议适配器（`--backend protocol`，默认禁用、不内嵌逆向协议代码、受企业策略硬锁与 `--ack-ban-risk` 双重保护）**。
 

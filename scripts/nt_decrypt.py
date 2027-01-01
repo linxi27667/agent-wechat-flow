@@ -584,6 +584,140 @@ def find_contact_db_path(message_db_path):
     return None
 
 
+def _open_contact_db(contact_db_path, contact_key_hex, contact_salt_hex):
+    """Open contact.db read-only with explicit or salt-derived key; return connection or None."""
+    if not contact_db_path or not os.path.isfile(contact_db_path):
+        return None
+    if not contact_key_hex or not contact_salt_hex:
+        try:
+            from nt_common import derive_database_key
+            derived_key, derived_salt = derive_database_key(
+                contact_db_path, contact_key_hex or '', contact_salt_hex or '')
+            if derived_key and derived_salt:
+                contact_key_hex, contact_salt_hex = derived_key, derived_salt
+        except Exception:
+            pass
+    if not contact_key_hex or not contact_salt_hex:
+        return None
+    from database_cache import DatabaseCache
+    raw_key = f"x'{contact_key_hex}{contact_salt_hex}'"
+    if DatabaseCache.is_enabled():
+        conn, _from_cache = open_database_with_cache(contact_db_path, raw_key, use_cache=True)
+        return conn
+    conn, _cur = connect_encrypted_readonly(contact_db_path, raw_key)
+    return conn
+
+
+def _pb_iter_fields_simple(buf):
+    """Minimal protobuf varint/length-delimited field iterator for chat_room ext_buffer."""
+    pos = 0
+    end = len(buf)
+    fields = []
+    while pos < end:
+        shift = 0
+        tag = 0
+        while pos < end:
+            b = buf[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+            if shift > 63:
+                return None
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            return None
+        if wire_type == 0:
+            val = 0
+            shift = 0
+            while pos < end:
+                b = buf[pos]
+                pos += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return None
+            fields.append((field_num, wire_type, val))
+        elif wire_type == 2:
+            length = 0
+            shift = 0
+            while pos < end:
+                b = buf[pos]
+                pos += 1
+                length |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return None
+            if pos + length > end:
+                return None
+            fields.append((field_num, wire_type, buf[pos:pos + length]))
+            pos += length
+        elif wire_type == 1:
+            if pos + 8 > end:
+                return None
+            fields.append((field_num, wire_type, buf[pos:pos + 8]))
+            pos += 8
+        elif wire_type == 5:
+            if pos + 4 > end:
+                return None
+            fields.append((field_num, wire_type, buf[pos:pos + 4]))
+            pos += 4
+        else:
+            return None
+    return fields
+
+
+def load_group_members(contact_db_path, contact_key_hex, contact_salt_hex, room):
+    """Read all display names (remark, nickname, group nickname) of each member in a WeChat group.
+
+    Returns {'members': [{'names': [...]}]} on success or {'error': '...'} on failure (never
+    pretends a read failure means an empty group).
+    """
+    conn = None
+    try:
+        conn = _open_contact_db(contact_db_path, contact_key_hex, contact_salt_hex)
+        if conn is None:
+            return {"error": "联系人库不可用"}
+        c = conn.cursor()
+        c.execute("SELECT id, ext_buffer FROM chat_room WHERE username = ?", (room,))
+        row = c.fetchone()
+        if row is None:
+            return {"error": "联系人库里没有这个群"}
+        group_names = {}
+        for field, wire, value in _pb_iter_fields_simple(bytes(row[1] or b'')) or []:
+            if field != 1 or wire != 2:
+                continue
+            member = {f: v for f, w, v in _pb_iter_fields_simple(value) or [] if w == 2}
+            if member.get(1) and member.get(2):
+                group_names[member[1].decode('utf-8', 'replace')] = member[2].decode('utf-8', 'replace')
+        c.execute(
+            "SELECT c.username, c.remark, c.nick_name FROM chatroom_member m "
+            "JOIN contact c ON c.id = m.member_id WHERE m.room_id = ?",
+            (row[0],),
+        )
+        members = [
+            {"names": list(dict.fromkeys(
+                n.strip() for n in (remark, nick, group_names.get(username)) if n and n.strip()
+            ))}
+            for username, remark, nick in c.fetchall()
+        ]
+        return {"members": members} if members else {"error": "没有读到群成员"}
+    except Exception as exc:
+        return {"error": f"读取群成员失败: {type(exc).__name__}"}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def load_contact_names(contact_db_path, contact_key_hex, contact_salt_hex):
     """Load wxid -> {remark, nick_name} map from contact.db.
 
@@ -595,40 +729,12 @@ def load_contact_names(contact_db_path, contact_key_hex, contact_salt_hex):
     一个没关的连接会把文件锁住（同一个坑早先在这个文件的分片读取里踩过一次）。
     读了一半也保留已经拿到的名字，而不是整份丢掉。
     """
-    if not contact_db_path or not os.path.isfile(contact_db_path):
-        return {}
-    # 联系人库与消息分片共用同一套密钥体系：消息那边早就通过 `derive_database_key`
-    # 查 dbKeyMap（按盐精确命中），联系人这边却只认 contactKey/contactSalt 两个字段。
-    # 结果是「扫描成功、消息读得出、昵称全是 id」——同一套密钥两条入口行为不一致。
-    # 这里补上同样的查表：字段为空时按 contact.db 自己的盐去 dbKeyMap 里取。
-    if not contact_key_hex or not contact_salt_hex:
-        try:
-            from nt_common import derive_database_key
-            derived_key, derived_salt = derive_database_key(
-                contact_db_path, contact_key_hex or '', contact_salt_hex or '')
-            if derived_key and derived_salt:
-                contact_key_hex, contact_salt_hex = derived_key, derived_salt
-        except Exception:
-            pass
-    if not contact_key_hex or not contact_salt_hex:
-        return {}
-
     name_map = {}
     conn = None
     try:
-        from database_cache import DatabaseCache
-        cache_enabled = DatabaseCache.is_enabled()
-        raw_key = f"x'{contact_key_hex}{contact_salt_hex}'"
-
-        # 两个分支返回的第二个值**不是同一种东西**：`open_database_with_cache` 给
-        # `(conn, 是否命中缓存)`，`connect_encrypted_readonly` 给 `(conn, cursor)`。
-        # 所以游标一律自己取，别从解包里接——接错的那个不会响（`c` 未定义 →
-        # NameError → 被下面的 except 吞掉 → 静默返回空表，本机实测 53,057 个
-        # 联系人全部变成裸 wxid）。
-        if cache_enabled:
-            conn, _from_cache = open_database_with_cache(contact_db_path, raw_key, use_cache=True)
-        else:
-            conn, _cur = connect_encrypted_readonly(contact_db_path, raw_key)
+        conn = _open_contact_db(contact_db_path, contact_key_hex, contact_salt_hex)
+        if conn is None:
+            return {}
         c = conn.cursor()
 
         # contact.db schema: username, alias, remark, nick_name, ...

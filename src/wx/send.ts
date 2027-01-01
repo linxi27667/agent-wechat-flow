@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import type { Message } from '../types.js'
 import { resolvePackageRoot } from '../utils/packageRoot.js'
 import { wecomService } from '../wecom/service.js'
 import { acquireDesktopLock, DEFAULT_LOCK_STALE_MS } from './desktopLock.js'
@@ -10,15 +11,18 @@ import { compactText, type WxFormat } from './format.js'
 import { inspectOutboundFile, verifyFileIntegrity, type InspectedOutboundFile } from './mediaValidate.js'
 import { defaultPacingForSource, findDotNetCsc, nativeOpenOrSendChat, type DesktopPacingMode } from './nativeDesktop.js'
 import type { ChatDataProvider } from './provider.js'
-import { assertSafeOutputPath } from './safety.js'
+import { assertSafeOutputPath, maskSecrets } from './safety.js'
 import {
   acquireStateLock,
   checkMandatoryConfirmPolicy,
+  checkSensitiveContentPolicy,
   getProcessStartApproxMs,
   isProcessAlive,
   readJsonSafe,
   writeJsonAtomicSync,
 } from './sendStore.js'
+
+export { checkSensitiveContentPolicy, maskSecrets }
 
 export type DesktopBackendMode = 'auto' | 'builtin' | 'external'
 
@@ -49,7 +53,10 @@ export interface SendItemResult {
   index: number
   type: SendItem['type']
   label: string
+  fileName?: string
+  sizeBytes?: number
   sha256?: string
+  mentions?: string[]
   status: SendItemStatus
   messageId?: string
   detail?: string
@@ -74,6 +81,9 @@ export interface SendItem {
   type: 'text' | 'image' | 'file' | 'sticker'
   text?: string
   path?: string
+  fileName?: string
+  mentions?: string[]
+  approvedFile?: { sha256?: string; sizeBytes?: number }
 }
 
 export const DEFAULT_DESKTOP_RATE_LIMIT = { perMinute: 5, perHour: 25, perDay: 120 } as const
@@ -221,6 +231,8 @@ export interface SendLedgerEntry {
   displayName: string
   itemCount: number
   delivery: SendDeliveryState
+  deliveryPhase?: string
+  composerMayContainContent?: boolean
   retry: SendRetrySafety
   attemptId?: string
   target?: string
@@ -390,8 +402,12 @@ export function clearRiskCooldown(source?: 'wechat' | 'wecom'): void {
 
 export function checkDesktopRateLimit(
   source: 'wechat' | 'wecom',
-  opts: { perMinute?: number; perHour?: number; perDay?: number; nowSec?: number } = {},
+  opts: { perMinute?: number; perHour?: number; perDay?: number; nowSec?: number; addItems?: number } = {},
 ): DesktopRateWindowStatus {
+  // Count actual per-item weight plus incoming batch size; if a single batch itself exceeds the cap,
+  // allow it only when the current window is empty.
+  const adding = Math.max(1, Math.floor(opts.addItems ?? 1))
+  const full = (count: number, max: number) => count >= max || (count > 0 && count + adding > max)
   const defaults = DESKTOP_RATE_LIMITS[source]
   const minuteMax = Math.max(1, Math.floor(opts.perMinute ?? defaults.perMinute))
   const hourMax = Math.max(minuteMax, Math.floor(opts.perHour ?? defaults.perHour))
@@ -409,17 +425,33 @@ export function checkDesktopRateLimit(
       e.delivery !== 'dry_run' &&
       e.delivery !== 'not_delivered' &&
       e.ts >= dayCutoff &&
-      e.ts <= nowSec + 5,
+      e.ts <= nowSec + 60,
   )
   const hourEntries = dayEntries.filter((e) => e.ts >= hourCutoff)
   const minEntries = hourEntries.filter((e) => e.ts >= minCutoff)
-  const minuteCount = minEntries.length
-  const hourCount = hourEntries.length
-  const dayCount = dayEntries.length
+  const weighEntry = (e: SendLedgerEntry): number => {
+    const tried = e.itemResults?.filter((it) => it.status !== 'not_attempted').length
+    return Math.max(1, tried ?? e.itemCount ?? 1)
+  }
+  const weigh = (list: SendLedgerEntry[]) => list.reduce((sum, e) => sum + weighEntry(e), 0)
+  const waitFor = (list: SendLedgerEntry[], max: number, windowSec: number): number => {
+    const sorted = [...list].sort((a, b) => a.ts - b.ts)
+    let remaining = weigh(sorted)
+    for (const e of sorted) {
+      remaining -= weighEntry(e)
+      if (!full(remaining, max)) {
+        return Math.max(1, e.ts + windowSec - nowSec)
+      }
+    }
+    const oldest = sorted[0]?.ts ?? nowSec
+    return Math.max(1, oldest + windowSec - nowSec)
+  }
+  const minuteCount = weigh(minEntries)
+  const hourCount = weigh(hourEntries)
+  const dayCount = weigh(dayEntries)
 
-  if (minuteCount >= minuteMax) {
-    const oldest = Math.min(...minEntries.map((e) => e.ts))
-    const retryAfterSec = Math.max(1, oldest + 60 - nowSec)
+  if (full(minuteCount, minuteMax)) {
+    const retryAfterSec = waitFor(minEntries, minuteMax, 60)
     return {
       allowed: false,
       minuteCount,
@@ -428,13 +460,12 @@ export function checkDesktopRateLimit(
       hourMax,
       dayCount,
       dayMax,
-      reason: `触发 ${source} 桌面分钟频控上限（${minuteCount}/${minuteMax} 条/分钟），请约 ${retryAfterSec} 秒后再试`,
+      reason: `触发 ${source} 桌面分钟频控上限（已有 ${minuteCount} + 本次 ${adding} > ${minuteMax} 条/分钟），请约 ${retryAfterSec} 秒后再试`,
       retryAfterSec,
     }
   }
-  if (hourCount >= hourMax) {
-    const oldest = Math.min(...hourEntries.map((e) => e.ts))
-    const retryAfterSec = Math.max(1, oldest + 3600 - nowSec)
+  if (full(hourCount, hourMax)) {
+    const retryAfterSec = waitFor(hourEntries, hourMax, 3600)
     return {
       allowed: false,
       minuteCount,
@@ -443,13 +474,12 @@ export function checkDesktopRateLimit(
       hourMax,
       dayCount,
       dayMax,
-      reason: `触发 ${source} 桌面小时频控上限（${hourCount}/${hourMax} 条/小时），请约 ${retryAfterSec} 秒后再试`,
+      reason: `触发 ${source} 桌面小时频控上限（已有 ${hourCount} + 本次 ${adding} > ${hourMax} 条/小时），请约 ${retryAfterSec} 秒后再试`,
       retryAfterSec,
     }
   }
-  if (dayCount >= dayMax) {
-    const oldest = Math.min(...dayEntries.map((e) => e.ts))
-    const retryAfterSec = Math.max(1, oldest + 86400 - nowSec)
+  if (full(dayCount, dayMax)) {
+    const retryAfterSec = waitFor(dayEntries, dayMax, 86400)
     return {
       allowed: false,
       minuteCount,
@@ -458,7 +488,7 @@ export function checkDesktopRateLimit(
       hourMax,
       dayCount,
       dayMax,
-      reason: `触发 ${source} 桌面单日频控上限（${dayCount}/${dayMax} 条/24h），请改用群机器人 Webhook 或等待配额恢复`,
+      reason: `触发 ${source} 桌面单日频控上限（已有 ${dayCount} + 本次 ${adding} > ${dayMax} 条/24h），请改用群机器人 Webhook 或等待配额恢复`,
       retryAfterSec,
     }
   }
@@ -625,17 +655,53 @@ function makeAttemptId(): string {
 
 function itemLabel(item: SendItem): string {
   if (item.type === 'text') {
-    return (item.text || '').replace(/\s+/g, ' ').trim().slice(0, 32)
+    return maskSecrets(item.text || '').replace(/\s+/g, ' ').trim().slice(0, 32)
   }
-  return basename(item.path || item.type)
+  return basename(item.path || item.fileName || item.type)
 }
 
 function isUnresolvedEntry(entry: SendLedgerEntry): boolean {
   if (entry.delivery === 'sending') return true
-  if ((entry.delivery === 'unknown' || entry.delivery === 'executed_unverified') && !entry.resolution) {
+  if (entry.resolution) return false
+  if (entry.delivery === 'unknown' || entry.delivery === 'executed_unverified') {
+    return true
+  }
+  if (entry.deliveryPhase === 'filled_not_submitted' || entry.composerMayContainContent === true) {
     return true
   }
   return false
+}
+
+const LEDGER_DELIVERIES = new Set<string>([
+  'dry_run',
+  'sending',
+  'verified',
+  'executed_unverified',
+  'not_delivered',
+  'unknown',
+])
+
+function isLedgerEntry(raw: unknown): raw is SendLedgerEntry {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const e = raw as Record<string, unknown>
+  const optional = (key: string, type: string) => e[key] === undefined || typeof e[key] === type
+  return (
+    typeof e.ts === 'number' &&
+    Number.isFinite(e.ts) &&
+    typeof e.dedupeKey === 'string' &&
+    e.dedupeKey !== '' &&
+    (e.channel === undefined || e.channel === 'desktop' || e.channel === 'webhook') &&
+    (e.source === 'wechat' || e.source === 'wecom') &&
+    LEDGER_DELIVERIES.has(String(e.delivery)) &&
+    optional('resolution', 'string') &&
+    optional('target', 'string') &&
+    optional('attemptId', 'string') &&
+    (e.itemResults === undefined ||
+      (Array.isArray(e.itemResults) &&
+        e.itemResults.every(
+          (it: any) => it && typeof it === 'object' && typeof it.index === 'number' && typeof it.status === 'string',
+        )))
+  )
 }
 
 function pruneLedgerEntries(entries: SendLedgerEntry[], nowSec = Math.floor(Date.now() / 1000)): SendLedgerEntry[] {
@@ -658,12 +724,25 @@ function validateSendLedgerFile(raw: unknown): SendLedgerFile | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Partial<SendLedgerFile>
   if (r.version !== 1 || !Array.isArray(r.entries)) return null
+  if (!r.entries.every((e) => isLedgerEntry(e))) return null
   return { version: 1, entries: r.entries }
 }
 
 function loadSendLedgerWithStatus(): { ledger: SendLedgerFile; status: 'ok' | 'missing' | 'corrupted'; backupPath?: string } {
   const res = readJsonSafe(sendLedgerPath(), validateSendLedgerFile, { version: 1, entries: [] })
   return { ledger: res.data, status: res.status, ...(res.backupPath ? { backupPath: res.backupPath } : {}) }
+}
+
+function loadSendLedgerStrict(): SendLedgerFile {
+  const { ledger, status } = loadSendLedgerWithStatus()
+  if (status === 'corrupted') {
+    throw new Error(`发送台账无法读取，已停止判断以免误发或错判。请先核对最近发送记录并移开损坏文件: ${sendLedgerPath()}`)
+  }
+  return ledger
+}
+
+export function readSendLedgerEntriesStrict(): SendLedgerEntry[] {
+  return loadSendLedgerStrict().entries
 }
 
 function loadSendLedger(): SendLedgerFile {
@@ -690,7 +769,10 @@ export function computeSendDedupeKey(input: {
   }
   const normItems = input.items
     .map((it) => {
-      if (it.type === 'text') return `text:${it.text || ''}:`
+      if (it.type === 'text') {
+        const mentionPart = it.mentions?.length ? `@${it.mentions.join(',')}:` : ''
+        return `text:${it.text || ''}:${mentionPart}`
+      }
       const abs = it.path ? resolve(it.path) : ''
       if (abs && existsSync(abs)) {
         try {
@@ -734,7 +816,12 @@ export function computeConfirmDigest(input: {
     items: input.items.map((it, idx) => {
       if (it.type === 'text') {
         const textSha256 = createHash('sha256').update(String(it.text || ''), 'utf8').digest('hex')
-        return { index: idx, type: 'text', textSha256 }
+        return {
+          index: idx,
+          type: 'text',
+          textSha256,
+          ...(it.mentions?.length ? { mentions: [...it.mentions] } : {}),
+        }
       }
       const insp = input.inspectedFiles?.get(idx)
       if (insp) {
@@ -754,12 +841,23 @@ export const INTERRUPTED_SEND_STALE_SEC = 300
 
 /**
  * Reconcile orphan `sending` entries whose owner PID has died or exceeded the stale threshold.
+ * Fails closed (`unreadable: true`) if the send ledger is corrupted — never guesses conclusions.
  */
 export function reconcileInterruptedSends(nowSec = Math.floor(Date.now() / 1000)): {
   recoveredCount: number
   recoveredAttemptIds: string[]
+  unreadable?: boolean
+  backupPath?: string
 } {
-  const { ledger } = loadSendLedgerWithStatus()
+  const { ledger, status, backupPath } = loadSendLedgerWithStatus()
+  if (status === 'corrupted') {
+    return {
+      recoveredCount: 0,
+      recoveredAttemptIds: [],
+      unreadable: true,
+      ...(backupPath ? { backupPath } : {}),
+    }
+  }
   let changed = false
   const recoveredAttemptIds: string[] = []
   for (const e of ledger.entries) {
@@ -915,8 +1013,15 @@ export async function reconcileSendAttempt(opts: {
   const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000)
   const lock = await acquireStateLock(sendLedgerLockPath(), { waitMs: 8000, staleMs: 30_000 })
   try {
-    reconcileInterruptedSends(nowSec)
-    const ledger = loadSendLedger()
+    const rec = reconcileInterruptedSends(nowSec)
+    if (rec.unreadable) {
+      return {
+        ok: false,
+        code: 'LEDGER_UNREADABLE',
+        message: '发送台账无法读取，已停止核销以免误判，请先核对台账备份文件',
+      }
+    }
+    const ledger = loadSendLedgerStrict()
     const idx = ledger.entries.findIndex((e) => e.attemptId === attemptId)
     if (idx < 0) {
       return { ok: false, code: 'ATTEMPT_NOT_FOUND', message: `未找到发送记录: ${attemptId}` }
@@ -933,15 +1038,17 @@ export async function reconcileSendAttempt(opts: {
       if (entry.delivery !== 'unknown' && entry.delivery !== 'executed_unverified') {
         return { ok: false, code: 'NOT_UNRESOLVED', message: `记录 ${attemptId} 当前状态为 ${entry.delivery}，无需回读核销` }
       }
-      const probeItems: SendItem[] = (entry.textProbes || []).map((t) => ({ type: 'text' as const, text: t }))
+      const probeItems: SendItem[] = buildReconcileProbeItems(entry)
       const check = await verifyDeliveryInLocalDb({
         source: entry.source,
         talker: entry.target,
         provider: opts.provider,
-        items: probeItems.length > 0 ? probeItems : Array.from({ length: entry.itemCount }, () => ({ type: 'file' as const })),
+        items: probeItems,
         preSendSec: entry.watermark?.capturedAtSec ?? entry.ts,
         watermark: entry.watermark,
         waitMs: 0,
+        ignoreImages: entry.delivery === 'unknown',
+        excludeMessageIds: messagesClaimedByOthers(ledger.entries, entry.source, entry.target, attemptId),
       })
       if (!check.matched) {
         return { ok: false, entry, code: 'DB_VERIFY_NO_MATCH', message: `回读核验仍未完全匹配: ${check.detail}` }
@@ -1311,12 +1418,27 @@ function validateAndInspectSendItems(
       if (Buffer.byteLength(txt, 'utf8') > 64 * 1024) {
         throw new Error(`第 ${idx + 1} 条文本消息超过 64 KiB 上限`)
       }
-      return { type: 'text', text: txt }
+      let cleanMentions: string[] | undefined
+      if (it.mentions && it.mentions.length > 0) {
+        cleanMentions = it.mentions.map((m) => String(m || '').trim())
+        if (cleanMentions.some((m) => !m || /[\r\n\0]/.test(m) || m.length > 64)) {
+          throw new Error(`第 ${idx + 1} 条文本消息包含无效 @成员 名称`)
+        }
+      }
+      return { type: 'text', text: txt, ...(cleanMentions ? { mentions: cleanMentions } : {}) }
+    }
+    if (it.mentions && it.mentions.length > 0) {
+      throw new Error(`第 ${idx + 1} 条非文本附件消息不支持 @成员`)
     }
     try {
       const insp = inspectOutboundFile(String(it.path || ''), it.type, channel)
       inspectedFiles.set(idx, insp)
-      return { type: it.type, path: insp.absPath }
+      return {
+        type: it.type,
+        path: insp.absPath,
+        fileName: basename(insp.absPath),
+        approvedFile: { sha256: insp.sha256, sizeBytes: insp.sizeBytes },
+      }
     } catch (err: any) {
       throw new Error(`第 ${idx + 1} 条 ${err?.message || err}`)
     }
@@ -1661,7 +1783,7 @@ function matchesTextProbe(text: string, msgText: string): boolean {
   const hay = compactText(msgText)
   if (!needle || !hay) return false
   if (needle.length <= 32) {
-    return hay.includes(needle)
+    return hay === needle || hay.includes(needle)
   }
   const head = needle.slice(0, 24)
   if (!hay.includes(head)) return false
@@ -1672,6 +1794,210 @@ function matchesTextProbe(text: string, msgText: string): boolean {
   return true
 }
 
+/** Expected text in local chat DB after sending a text item with optional `@` mentions. */
+export function expectedTextForItem(it: SendItem): string {
+  return `${(it.mentions || []).map((m) => `@${m} `).join('')}${it.text || ''}`
+}
+
+export function matchesTextItem(it: SendItem, msgText: string, source: 'wechat' | 'wecom'): boolean {
+  const plain = (v: string) => v.replace(/[\u2005\u00a0]/g, ' ')
+  const count = it.mentions?.length ?? 0
+  if (count === 0) {
+    const want = it.text || ''
+    return want.startsWith('@') ? matchesTextProbe(plain(want), plain(msgText)) : matchesTextProbe(want, msgText)
+  }
+  const got = plain(msgText)
+  const body = plain(it.text || '')
+  if (matchesTextProbe(plain(expectedTextForItem(it)), got)) return true
+  // WeCom records exact member names; WeChat writes nickname instead of remark, so verify mention count + exact body.
+  if (source !== 'wechat') return false
+  const head = new RegExp(`^(?:@[^@\\n]{1,64}? ){${count}}`)
+  const at = got.lastIndexOf(body.trimEnd())
+  return at > 0 && head.test(got) && new RegExp(`${head.source}$`).test(got.slice(0, at)) && matchesTextProbe(body, got.slice(at))
+}
+
+export function isRecalledDbMessage(m: Message, source: 'wechat' | 'wecom'): boolean {
+  if (source === 'wecom' && m.localType === 2063) return true
+  const text = String(m.parsedContent || m.content || '').trim()
+  if (source === 'wecom' && text === '消息已撤回') return true
+  if (source === 'wechat' && m.localType === 10000 && /撤回了一条消息/.test(text)) return true
+  return false
+}
+
+export function isImageDbMessage(m: Message, source: 'wechat' | 'wecom'): boolean {
+  if (source === 'wecom') {
+    return (
+      m.mediaType === '图片' ||
+      m.localType === 14 ||
+      m.localType === 29 ||
+      m.localType === 4 ||
+      m.mediaType === 'image' ||
+      m.mediaType === 'sticker' ||
+      Boolean(m.imageFileName)
+    )
+  }
+  return (
+    m.localType === 3 ||
+    m.localType === 47 ||
+    m.mediaType === 'image' ||
+    m.mediaType === 'sticker' ||
+    m.mediaType === '图片' ||
+    Boolean(m.imageFileName)
+  )
+}
+
+/** Stickers cannot prove a static image delivery; animated GIFs may be stored as stickers. */
+export function matchesImageItem(it: SendItem, m: Message, source: 'wechat' | 'wecom'): boolean {
+  if (!isImageDbMessage(m, source)) return false
+  const sticker = m.mediaType === 'sticker' || (source === 'wechat' && m.localType === 47)
+  return !sticker || it.type === 'sticker' || /\.gif$/i.test(it.path || it.fileName || '')
+}
+
+export function isFileDbMessage(m: Message, source: 'wechat' | 'wecom'): boolean {
+  if (source === 'wecom') {
+    return (
+      m.mediaType === '文件' ||
+      m.localType === 15 ||
+      m.localType === 20 ||
+      m.mediaType === 'file'
+    )
+  }
+  if (m.mediaType === 'file' || m.mediaType === '文件') return true
+  if (m.localType > 0xffffffff) {
+    const lowType = m.localType % 0x100000000
+    const subType = Math.floor(m.localType / 0x100000000)
+    // WeChat NT 4.x packed AppMsg: ONLY subType=6 is a genuine file attachment (reject 57=quote, 5=link, 19=forward, 33=miniprogram).
+    return lowType === 49 && subType === 6
+  }
+  return m.localType === 49 && Boolean(m.mediaFileName || m.appTitle)
+}
+
+export function matchesFileDbMessage(
+  expectedPathOrName: string,
+  m: Message,
+  source: 'wechat' | 'wecom',
+  approvedSize?: number,
+): boolean {
+  const expectedName = basename(String(expectedPathOrName || '').trim()).toLowerCase()
+  if (!expectedName) return false
+  if (!isFileDbMessage(m, source)) return false
+  const size = (m as { mediaSize?: number }).mediaSize
+  if (typeof size === 'number' && size > 0) {
+    // Only compare against recorded approvedSize or an explicit absolute path (never probe CWD for bare filename).
+    let localSize = approvedSize
+    if (localSize === undefined && isAbsolute(expectedPathOrName)) {
+      try {
+        const st = statSync(expectedPathOrName)
+        if (st.isFile()) localSize = st.size
+      } catch {
+        // missing local file -> cannot verify size mismatch
+      }
+    }
+    if (localSize !== undefined && localSize !== size) return false
+  }
+  const candidates: string[] = []
+  if (m.mediaFileName) candidates.push(String(m.mediaFileName))
+  const extraNames = (m as any).mediaFileNames
+  if (Array.isArray(extraNames)) {
+    for (const n of extraNames) {
+      if (typeof n === 'string' && n.trim()) candidates.push(n)
+    }
+  }
+  if (m.appTitle) candidates.push(String(m.appTitle))
+  // Only trust [文件: ...] / [文件] ... syntax when message type is already confirmed as a genuine file message.
+  const isConfirmedFileType =
+    source === 'wecom' ||
+    m.mediaType === 'file' ||
+    m.mediaType === '文件' ||
+    (m.localType > 0xffffffff && m.localType % 0x100000000 === 49 && Math.floor(m.localType / 0x100000000) === 6)
+  if (isConfirmedFileType) {
+    const parsed = String(m.parsedContent || '').trim()
+    // WeCom formats "[文件: name]", WeChat formats "[文件] name"
+    const shown = /^\[文件[:：]\s*(.+?)\]$/.exec(parsed)?.[1] || /^\[文件\]\s+(.+)$/.exec(parsed)?.[1]
+    if (shown) candidates.push(shown.trim())
+  }
+  return candidates.some((c) => {
+    const clean = c.trim().toLowerCase()
+    if (!clean) return false
+    return clean === expectedName || basename(clean) === expectedName
+  })
+}
+
+export function messagesClaimedByOthers(
+  entries: SendLedgerEntry[],
+  source: 'wechat' | 'wecom',
+  target: string,
+  excludeAttemptId?: string,
+): string[] {
+  const claimed = new Set<string>()
+  for (const e of entries) {
+    if (e.source !== source || e.target !== target) continue
+    if (excludeAttemptId && e.attemptId === excludeAttemptId) continue
+    if (!Array.isArray(e.itemResults)) continue
+    for (const it of e.itemResults) {
+      if (it.messageId && it.status === 'verified') claimed.add(it.messageId)
+    }
+  }
+  return [...claimed]
+}
+
+function buildReconcileProbeItems(entry: SendLedgerEntry): SendItem[] {
+  if (Array.isArray(entry.itemResults) && entry.itemResults.length > 0) {
+    let textIdx = 0
+    const texts = entry.textProbes || []
+    return entry.itemResults.map((r) => {
+      if (r.type === 'text') {
+        const t = texts[textIdx++] ?? r.label
+        return {
+          type: 'text' as const,
+          text: t,
+          ...(r.mentions?.length ? { mentions: r.mentions } : {}),
+        }
+      }
+      return {
+        type: r.type,
+        ...(r.fileName ? { path: r.fileName, fileName: r.fileName } : {}),
+        ...(typeof r.sizeBytes === 'number' || r.sha256
+          ? { approvedFile: { ...(r.sha256 ? { sha256: r.sha256 } : {}), ...(typeof r.sizeBytes === 'number' ? { sizeBytes: r.sizeBytes } : {}) } }
+          : {}),
+      }
+    })
+  }
+  const probeItems: SendItem[] = (entry.textProbes || []).map((t) => ({ type: 'text' as const, text: t }))
+  return probeItems.length > 0 ? probeItems : Array.from({ length: entry.itemCount }, () => ({ type: 'file' as const }))
+}
+
+/**
+ * Pure draft preservation helper: when an attempt was withdrawn or recalled, never overwrite the original draft.
+ */
+export function resolveDraftUpdateAfterAttempt<T extends Record<string, any>>(
+  originalDraft: T,
+  outcome: { withdrawn?: boolean; recalled?: boolean; patch: Partial<T> },
+): { draft: T; preservedOriginal: boolean } {
+  if (outcome.withdrawn || outcome.recalled) {
+    return { draft: originalDraft, preservedOriginal: true }
+  }
+  return { draft: { ...originalDraft, ...outcome.patch }, preservedOriginal: false }
+}
+
+/**
+ * Match a requested `@` mention against a group member list (remark / nickname / group nickname).
+ * Fails closed (`not_found` or `ambiguous`) instead of guessing when multiple members share a name.
+ */
+export function resolveGroupMentionLabels(
+  members: Array<{ names: string[] }>,
+  mention: string,
+): { ok: true; labels: string[] } | { ok: false; code: 'MENTION_NOT_FOUND' | 'MENTION_AMBIGUOUS' } {
+  const norm = (s: string) => String(s || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase()
+  const want = norm(mention)
+  if (!want) return { ok: false, code: 'MENTION_NOT_FOUND' }
+  const hits = members.filter((m) => Array.isArray(m.names) && m.names.some((n) => norm(n) === want))
+  if (hits.length === 0) return { ok: false, code: 'MENTION_NOT_FOUND' }
+  if (hits.length > 1) return { ok: false, code: 'MENTION_AMBIGUOUS' }
+  const labels = [...new Set(hits[0].names.map((n) => String(n || '').trim()).filter(Boolean))]
+  return labels.length > 0 ? { ok: true, labels } : { ok: false, code: 'MENTION_NOT_FOUND' }
+}
+
 export async function verifyDeliveryInLocalDb(opts: {
   source: 'wechat' | 'wecom'
   talker: string
@@ -1680,6 +2006,8 @@ export async function verifyDeliveryInLocalDb(opts: {
   preSendSec: number
   watermark?: DbReadbackWatermark
   waitMs?: number
+  excludeMessageIds?: string[]
+  ignoreImages?: boolean
 }): Promise<{
   matched: boolean
   matchedCount: number
@@ -1693,6 +2021,7 @@ export async function verifyDeliveryInLocalDb(opts: {
   const expectedCount = opts.items.length
   const wm = opts.watermark
   const knownKeys = new Set(wm?.knownSelfKeys || [])
+  const excludedIds = new Set(opts.excludeMessageIds || [])
   const rangeStart = Math.max(0, (wm?.capturedAtSec ?? opts.preSendSec) - 5)
 
   let lastMatchedCount = 0
@@ -1711,6 +2040,9 @@ export async function verifyDeliveryInLocalDb(opts: {
       const msgs = await opts.provider.getMessagesInRange(opts.talker, 40, rangeStart, undefined)
       const selfMsgs = msgs.filter((m) => {
         if (m.isSend !== 1) return false
+        if (isRecalledDbMessage(m, opts.source)) return false
+        const msgId = m.serverId || String(m.localId)
+        if (excludedIds.has(msgId)) return false
         if (wm) {
           if (knownKeys.has(dbMsgKey(m))) return false
           if (wm.maxLocalId > 0) {
@@ -1730,12 +2062,12 @@ export async function verifyDeliveryInLocalDb(opts: {
       const msgIds: string[] = opts.items.map(() => '')
       let matchedCount = 0
 
-      // Pass 1: exact text & file-name matches (1-to-1 consumption prevents double counting)
+      // Pass 1: strict text/mention & file-name+size matches (1-to-1 consumption prevents double counting)
       for (let i = 0; i < opts.items.length; i++) {
         const it = opts.items[i]
         if (it.type === 'text' && it.text) {
           const hitIdx = selfMsgs.findIndex(
-            (m, mi) => !consumed.has(mi) && matchesTextProbe(it.text || '', m.parsedContent || m.content || ''),
+            (m, mi) => !consumed.has(mi) && matchesTextItem(it, m.parsedContent || m.content || '', opts.source),
           )
           if (hitIdx >= 0) {
             consumed.add(hitIdx)
@@ -1743,13 +2075,12 @@ export async function verifyDeliveryInLocalDb(opts: {
             msgIds[i] = selfMsgs[hitIdx].serverId || String(selfMsgs[hitIdx].localId)
             matchedCount += 1
           }
-        } else if (it.type === 'file' && it.path) {
-          const fName = basename(it.path).toLowerCase()
-          const hitIdx = selfMsgs.findIndex((m, mi) => {
-            if (consumed.has(mi)) return false
-            const hay = `${m.mediaFileName || ''} ${m.appTitle || ''} ${m.parsedContent || ''} ${m.content || ''}`.toLowerCase()
-            return hay.includes(fName)
-          })
+        } else if (it.type === 'file' && (it.path || it.fileName)) {
+          const hitIdx = selfMsgs.findIndex(
+            (m, mi) =>
+              !consumed.has(mi) &&
+              matchesFileDbMessage(it.path || it.fileName || '', m, opts.source, it.approvedFile?.sizeBytes),
+          )
           if (hitIdx >= 0) {
             consumed.add(hitIdx)
             statuses[i] = 'verified'
@@ -1759,33 +2090,15 @@ export async function verifyDeliveryInLocalDb(opts: {
         }
       }
 
-      // Pass 2: media/image/sticker & unnamed file fallback (strictly after watermark, 1-to-1)
+      // Pass 2: strict image/sticker type match only (1-to-1). No arbitrary-message fallback.
+      // If more new self images arrived than expected (concurrent send) or ignoreImages is set, never auto-verify images.
+      const wantImages = opts.items.filter((it) => it.type === 'image' || it.type === 'sticker').length
+      const newImages = selfMsgs.filter((m, mi) => !consumed.has(mi) && isImageDbMessage(m, opts.source)).length
       for (let i = 0; i < opts.items.length; i++) {
-        if (statuses[i] === 'verified') continue
+        if (statuses[i] === 'verified' || newImages > wantImages || opts.ignoreImages) continue
         const it = opts.items[i]
         if (it.type === 'image' || it.type === 'sticker') {
-          let hitIdx = selfMsgs.findIndex(
-            (m, mi) =>
-              !consumed.has(mi) &&
-              (m.localType === 3 || m.localType === 47 || m.mediaType === 'image' || m.mediaType === 'sticker' || Boolean(m.imageFileName)),
-          )
-          if (hitIdx < 0) {
-            hitIdx = selfMsgs.findIndex((m, mi) => !consumed.has(mi) && m.localType !== 1)
-          }
-          if (hitIdx < 0) {
-            hitIdx = selfMsgs.findIndex((_, mi) => !consumed.has(mi))
-          }
-          if (hitIdx >= 0) {
-            consumed.add(hitIdx)
-            statuses[i] = 'verified'
-            msgIds[i] = selfMsgs[hitIdx].serverId || String(selfMsgs[hitIdx].localId)
-            matchedCount += 1
-          }
-        } else if (it.type === 'file') {
-          let hitIdx = selfMsgs.findIndex((m, mi) => !consumed.has(mi) && m.localType !== 1)
-          if (hitIdx < 0) {
-            hitIdx = selfMsgs.findIndex((_, mi) => !consumed.has(mi))
-          }
+          const hitIdx = selfMsgs.findIndex((m, mi) => !consumed.has(mi) && matchesImageItem(it, m, opts.source))
           if (hitIdx >= 0) {
             consumed.add(hitIdx)
             statuses[i] = 'verified'
@@ -1814,7 +2127,7 @@ export async function verifyDeliveryInLocalDb(opts: {
         ? `本地库仅回读命中 ${matchedCount}/${expectedCount} 条己方新消息（未全部确认，禁止自动重发）`
         : '已提交发送，但本地库暂未匹配到本次新增消息'
     } catch (e: any) {
-      lastDetail = `回读检查异常: ${String(e?.message || e).slice(0, 120)}`
+      lastDetail = `回读检查异常: ${maskSecrets(String(e?.message || e)).slice(0, 120)}`
     }
   }
   return {
@@ -2365,11 +2678,20 @@ export async function executeSend(opts: {
     mentionedList: opts.mentionedList,
     stageOnly: opts.stageOnly,
   })
-  const mandatoryPolicy = checkMandatoryConfirmPolicy({
+  const mandatoryTargetPolicy = checkMandatoryConfirmPolicy({
     target: opts.target,
     displayName: opts.displayName,
     policyPath: opts.policyPath,
   })
+  const sensitivePolicy = checkSensitiveContentPolicy({
+    target: opts.target,
+    displayName: opts.displayName,
+    texts: validItems.filter((it) => it.type === 'text' && it.text).map((it) => it.text!),
+    fileNames: validItems.filter((it) => it.type !== 'text').map((it) => it.fileName || basename(it.path || '')),
+    mentions: validItems.flatMap((it) => it.mentions || []),
+    policyPath: opts.policyPath,
+  })
+  const mandatoryPolicy = mandatoryTargetPolicy.required ? mandatoryTargetPolicy : sensitivePolicy
   const engine = opts.channel === 'desktop'
     ? resolveDesktopEngine(opts.bridgeDir, opts.desktopBackend || 'auto')
     : null
@@ -2386,7 +2708,7 @@ export async function executeSend(opts: {
       ? { duplicate: false as const }
       : checkDuplicateSend(dedupeKey, opts.cooldownSec ?? 600)
     const rateStatus = opts.channel === 'desktop'
-      ? checkDesktopRateLimit(opts.source, opts.rateLimit)
+      ? checkDesktopRateLimit(opts.source, { ...opts.rateLimit, addItems: validItems.length })
       : undefined
     const riskStatus = opts.channel === 'desktop'
       ? checkRiskCooldown(opts.source)
@@ -2591,7 +2913,26 @@ export async function executeSend(opts: {
     // Phase A: lock ledger -> reconcile -> duplicate check -> reserve `sending`
     const preLock = await acquireStateLock(sendLedgerLockPath(), { waitMs: 8000, staleMs: 30_000 })
     try {
-      reconcileInterruptedSends()
+      const rec = reconcileInterruptedSends()
+      if (rec.unreadable) {
+        return {
+          success: false,
+          dryRun: false,
+          channel: 'webhook',
+          source: opts.source,
+          target: opts.target,
+          displayName: opts.displayName,
+          delivery: 'not_delivered',
+          deliverySemantics: 'not_delivered',
+          retry: 'unsafe',
+          dbVerified: false,
+          itemCount: validItems.length,
+          dedupeKey,
+          confirmDigest,
+          code: 'LEDGER_UNREADABLE',
+          error: '发送台账无法读取，已拦截发送以免重复投递，请先核查损坏台账备份',
+        }
+      }
       const dup = opts.allowDuplicate
         ? { duplicate: false as const }
         : checkDuplicateSend(dedupeKey, opts.cooldownSec ?? 600)
@@ -2735,8 +3076,29 @@ export async function executeSend(opts: {
   let report: SendReport | null = null
   try {
     // All mutable state checks MUST execute inside the cross-process desktop lock (eliminates TOCTOU).
-    reconcileInterruptedSends()
-    const rateStatus = checkDesktopRateLimit(opts.source, opts.rateLimit)
+    const rec = reconcileInterruptedSends()
+    if (rec.unreadable) {
+      return {
+        success: false,
+        dryRun: false,
+        channel: 'desktop',
+        source: opts.source,
+        target: opts.target,
+        displayName: opts.displayName,
+        delivery: 'not_delivered',
+        deliverySemantics: 'not_delivered',
+        retry: 'unsafe',
+        dbVerified: false,
+        itemCount: validItems.length,
+        dedupeKey,
+        confirmDigest,
+        code: 'LEDGER_UNREADABLE',
+        pacing,
+        ...(officialHint ? { officialChannelHint: officialHint } : {}),
+        error: '发送台账无法读取，已拦截发送以免重复投递，请先核查损坏台账备份',
+      }
+    }
+    const rateStatus = checkDesktopRateLimit(opts.source, { ...opts.rateLimit, addItems: validItems.length })
     const riskStatus = checkRiskCooldown(opts.source)
     const rateWindow = {
       minuteCount: rateStatus.minuteCount,
@@ -2930,12 +3292,21 @@ export async function executeSend(opts: {
         let deliverySemantics: SendDeliverySemantics = 'desktop_ui_submitted'
         let retry: SendRetrySafety = nativeRes.retry
         let detail = '内置桌面引擎已提交发送'
-        let itemResults: SendItemResult[] = nativeRes.itemResults || validItems.map((it, i) => ({
+        let itemResults: SendItemResult[] = (nativeRes.itemResults || validItems.map((it, i) => ({
           index: i,
           type: it.type,
           label: itemLabel(it),
-          status: 'executed_unverified',
-        }))
+          status: 'executed_unverified' as const,
+        }))).map((r, i) => {
+          const it = validItems[i]
+          const insp = inspectedFiles.get(i)
+          return {
+            ...r,
+            ...(it?.type === 'file' && (it.fileName || it.path) ? { fileName: it.fileName || basename(it.path!) } : {}),
+            ...(insp ? { sha256: insp.sha256, sizeBytes: insp.sizeBytes } : {}),
+            ...(it?.mentions?.length ? { mentions: it.mentions } : {}),
+          }
+        })
         if (opts.verifyDb !== false && opts.provider) {
           const check = await verifyDeliveryInLocalDb({
             source: opts.source,
@@ -2945,6 +3316,7 @@ export async function executeSend(opts: {
             preSendSec,
             watermark,
             waitMs: opts.verifyWaitMs,
+            excludeMessageIds: messagesClaimedByOthers(loadSendLedger().entries, opts.source, opts.target, attemptId),
           })
           dbVerified = check.matched
           detail = check.detail
@@ -3012,6 +3384,18 @@ export async function executeSend(opts: {
         verifyDb: opts.verifyDb,
         verifyWaitMs: opts.verifyWaitMs,
       })
+      if (report.itemResults) {
+        report.itemResults = report.itemResults.map((r, i) => {
+          const it = validItems[i]
+          const insp = inspectedFiles.get(i)
+          return {
+            ...r,
+            ...(it?.type === 'file' && (it.fileName || it.path) ? { fileName: it.fileName || basename(it.path!) } : {}),
+            ...(insp ? { sha256: insp.sha256, sizeBytes: insp.sizeBytes } : {}),
+            ...(it?.mentions?.length ? { mentions: it.mentions } : {}),
+          }
+        })
+      }
       if (report.success) {
         resetDesktopFailureStreak(opts.source)
       } else if (report.code === 'RISK_CONTROL_DETECTED') {

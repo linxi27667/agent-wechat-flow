@@ -305,10 +305,13 @@ export function decodeWecomRichSegments(raw: Uint8Array): Array<{ kind: 'text' |
     if (!contentBytes) return null
     const contentFields = parseProtobufFields(contentBytes)
     if (!contentFields) return null
-    const textBytes = contentFields.find((f) => f.wireType === 2 && f.field === 1)
+    // kind=5 is an @member segment: field 1 is member ID, field 2 is "Name " without leading '@'
+    const mention = kind === 5
+    const textBytes = contentFields.find((f) => f.wireType === 2 && f.field === (mention ? 2 : 1))
     if (!textBytes || textBytes.wireType !== 2) return null
-    const text = tryUtf8Strict(textBytes.bytes)
-    if (text === null) return null
+    const plain = tryUtf8Strict(textBytes.bytes)
+    if (plain === null) return null
+    const text = mention && !plain.startsWith('@') ? `@${plain}` : plain
     for (const ch of text) {
       const code = ch.codePointAt(0) ?? 0
       if (code < 0x20 && ch !== '\n' && ch !== '\r' && ch !== '\t') return null

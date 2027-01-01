@@ -13,6 +13,10 @@ export interface ChatDataProvider {
     failure?: ReadFailure
   }>
   listContacts(keyword?: string, limit?: number): Promise<Contact[]>
+  listContactsDetailed?(keyword?: string, limit?: number): Promise<{
+    contacts: Contact[]
+    failure?: ReadFailure
+  }>
   getMessages(talker: string, limit?: number, offset?: number): Promise<Message[]>
   getMessagesDetailed(talker: string, limit?: number, offset?: number): Promise<{
     messages: Message[]
