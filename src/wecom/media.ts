@@ -37,17 +37,17 @@ interface CacheMappingIndex {
 }
 
 const CACHE_SUBDIRS: ReadonlyArray<{ rel: string; kind: string }> = [
-  { rel: 'Cache\\File', kind: 'file' },
-  { rel: 'Cache\\Image', kind: 'image' },
-  { rel: 'Cache\\Video', kind: 'video' },
-  { rel: 'Cache\\Voice', kind: 'voice' },
+  { rel: join('Cache', 'File'), kind: 'file' },
+  { rel: join('Cache', 'Image'), kind: 'image' },
+  { rel: join('Cache', 'Video'), kind: 'video' },
+  { rel: join('Cache', 'Voice'), kind: 'voice' },
 ]
 
 const MAPPING_TYPE_DIR: Record<number, { rel: string; kind: string }> = {
-  1: { rel: 'Cache\\File', kind: 'file' },
-  2: { rel: 'Cache\\Image', kind: 'image' },
-  3: { rel: 'Cache\\Voice', kind: 'voice' },
-  4: { rel: 'Cache\\Video', kind: 'video' },
+  1: { rel: join('Cache', 'File'), kind: 'file' },
+  2: { rel: join('Cache', 'Image'), kind: 'image' },
+  3: { rel: join('Cache', 'Voice'), kind: 'voice' },
+  4: { rel: join('Cache', 'Video'), kind: 'video' },
 }
 
 export function loadCacheMappingIndex(accountRoot: string): CacheMappingIndex {
@@ -79,7 +79,8 @@ export function loadCacheMappingIndex(accountRoot: string): CacheMappingIndex {
         const rawFile = String(r.file_name || '').trim()
         const rawMd5 = String(r.file_md5 || '').trim().toLowerCase()
         if (!spec || !rawFile) continue
-        const fullPath = isAbsolute(rawFile) ? rawFile : join(accountRoot, spec.rel, rawFile)
+        const relParts = rawFile.split(/[\\/]+/).filter(Boolean)
+        const fullPath = isAbsolute(rawFile) ? rawFile : join(accountRoot, spec.rel, ...relParts)
         const isThumb = rawKey.endsWith('_thumb')
         const baseKey = isThumb ? rawKey.slice(0, -'_thumb'.length) : rawKey
         const entry: MappingEntry = {

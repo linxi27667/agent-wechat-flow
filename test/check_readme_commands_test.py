@@ -19,7 +19,10 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'scripts'))
 
-CLI_READY = os.path.exists(os.path.join(ROOT, 'cli.cjs'))
+CLI_READY = (
+    os.path.exists(os.path.join(ROOT, 'cli.cjs'))
+    and os.path.exists(os.path.join(ROOT, 'dist', 'bin', 'weflow-cli.js'))
+)
 
 
 @unittest.skipUnless(CLI_READY, '需要先 npm run build（cli.cjs 依赖 dist/）')

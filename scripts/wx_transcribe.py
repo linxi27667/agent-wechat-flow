@@ -17,6 +17,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _cli import emit  # noqa: E402
+
 try:
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
@@ -85,7 +88,7 @@ def main() -> int:
     try:
         file_list = [pathlib.Path(p) for p in json.loads(args.files)]
     except Exception as exc:
-        print(json.dumps({'ok': False, 'error': f'invalid --files json: {exc}', 'results': {}}, ensure_ascii=False))
+        emit({'ok': False, 'error': f'invalid --files json: {exc}', 'results': {}})
         return 1
 
     cache_dir = pathlib.Path(args.cache_dir)
@@ -104,7 +107,7 @@ def main() -> int:
             pending.append((fp, cfile))
 
     if not pending:
-        print(json.dumps({'ok': True, 'results': results, 'missingDeps': []}, ensure_ascii=False))
+        emit({'ok': True, 'results': results, 'missingDeps': []})
         return 0
 
     backend = None
@@ -126,12 +129,12 @@ def main() -> int:
             backend = None
 
     if backend is None:
-        print(json.dumps({
+        emit({
             'ok': False,
             'missingDeps': ['faster-whisper', 'pilk'],
             'installHint': '当前仅支持读取微信/企微自带原生转文字结果；如需离线 ASR 兜底可安装: pip install pilk faster-whisper',
             'results': results,
-        }, ensure_ascii=False))
+        })
         return 0
 
     missing: set[str] = set()
@@ -149,11 +152,11 @@ def main() -> int:
                 cfile.write_text(txt, encoding='utf-8')
                 results[str(fp)] = txt
 
-    print(json.dumps({
+    emit({
         'ok': len(missing) == 0,
         'missingDeps': sorted(missing),
         'results': results,
-    }, ensure_ascii=False))
+    })
     return 0
 
 

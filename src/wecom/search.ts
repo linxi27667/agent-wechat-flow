@@ -110,12 +110,17 @@ function tryIncrementalUpdateIndex(
     }
 
     const deltaRows = store.extractIndexableRowsSince(prevMaxId)
+    const hasFts = Boolean(
+      idxDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wecom_fts'").get(),
+    )
     execSqliteBatch(idxDb, 'BEGIN')
     const insMsg = idxDb.prepare(
       `INSERT INTO wecom_msgs (local_id, talker, display_name, kind, sender, create_time, content_type, media_kind, body, body_lower)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    const insFts = idxDb.prepare('INSERT INTO wecom_fts (rowid, body, display_name) VALUES (?, ?, ?)')
+    const insFts = hasFts
+      ? idxDb.prepare('INSERT INTO wecom_fts (rowid, body, display_name) VALUES (?, ?, ?)')
+      : null
     for (const r of deltaRows) {
       const res = insMsg.run(
         r.localId,
@@ -129,7 +134,7 @@ function tryIncrementalUpdateIndex(
         r.body,
         r.body.toLowerCase(),
       )
-      insFts.run(Number(res.lastInsertRowid), r.body, r.displayName)
+      insFts?.run(Number(res.lastInsertRowid), r.body, r.displayName)
     }
     const builtAt = new Date().toISOString()
     const upsertMeta = idxDb.prepare('INSERT OR REPLACE INTO wecom_meta (k, v) VALUES (?, ?)')
@@ -198,15 +203,24 @@ export function buildWecomSearchIndex(
         body TEXT NOT NULL,
         body_lower TEXT NOT NULL
       );
-      CREATE VIRTUAL TABLE wecom_fts USING fts5(body, display_name, tokenize='unicode61');
     `)
+    // Node 22.13 bundled sqlite omits FTS5 on some platforms; searchWecomIndex queries wecom_msgs directly.
+    let ftsEnabled = false
+    try {
+      execSqliteBatch(db, "CREATE VIRTUAL TABLE wecom_fts USING fts5(body, display_name, tokenize='unicode61');")
+      ftsEnabled = true
+    } catch {
+      ftsEnabled = false
+    }
 
     execSqliteBatch(db, 'BEGIN')
     const insMsg = db.prepare(
       `INSERT INTO wecom_msgs (local_id, talker, display_name, kind, sender, create_time, content_type, media_kind, body, body_lower)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    const insFts = db.prepare('INSERT INTO wecom_fts (rowid, body, display_name) VALUES (?, ?, ?)')
+    const insFts = ftsEnabled
+      ? db.prepare('INSERT INTO wecom_fts (rowid, body, display_name) VALUES (?, ?, ?)')
+      : null
     for (const r of rows) {
       const res = insMsg.run(
         r.localId,
@@ -220,7 +234,7 @@ export function buildWecomSearchIndex(
         r.body,
         r.body.toLowerCase(),
       )
-      insFts.run(Number(res.lastInsertRowid), r.body, r.displayName)
+      insFts?.run(Number(res.lastInsertRowid), r.body, r.displayName)
     }
 
     const builtAt = new Date().toISOString()

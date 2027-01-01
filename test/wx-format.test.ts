@@ -180,7 +180,7 @@ test('sanitizeFileName、formatContacts、倒序与媒体路径内联标注', ()
     mediaBaseDir: 'C:\\media',
   })
   assert.ok(desc.indexOf('收到') < desc.indexOf('[图片]'), 'desc 应最新消息在前')
-  assert.match(desc, /→ C:\\media\\wxid_123_assets\\img_10\.jpg/)
+  assert.match(desc, /→ C:\\media[\\/]wxid_123_assets[\\/]img_10\.jpg/)
 })
 
 test('formatSessions 清理 @openim 前缀；resolveSenderLabel 识别系统消息与 multi extraPaths 渲染', () => {

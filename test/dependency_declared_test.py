@@ -47,6 +47,7 @@ ALLOWED_UNDECLARED = {
     'pywxdump': '3.x 密钥提取，可选',
     'win32crypt': 'Windows DPAPI，仅 Windows 有意义',
     'fitz': 'PDF 渲染，可选（check 里作为可选依赖提示）',
+    'pypdf': '读 PDF 备选纯 Python 解析器，可选（read_document.py）',
     # `read_document.py`（读用户给的 Office 文件）才需要，不进主流程依赖：
     # 装包里硬塞 python-docx/python-pptx 这类重依赖，对不读 Office 的人是白装。
     # 缺它们时脚本会明确 ImportError 而不是静默跳过。

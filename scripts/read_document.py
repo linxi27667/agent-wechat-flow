@@ -232,8 +232,10 @@ def read_html(path):
             tag.decompose()
         return soup.get_text('\n', strip=True)
     except ImportError:
+        import html as _html
         import re
-        return re.sub(r'<[^>]+>', ' ', text)
+        cleaned = re.sub(r'(?is)<(script|style|noscript)\b[^>]*>.*?</\1\s*>', ' ', text)
+        return _html.unescape(re.sub(r'<[^>]+>', ' ', cleaned))
 
 
 def find_by_name(name, wechat_dir):

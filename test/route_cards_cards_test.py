@@ -16,8 +16,10 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -58,14 +60,44 @@ def last_json(text):
     return None
 
 
+def _make_synthetic_fts_db(path):
+    """创建仅含合成消息的 SQLite FTS 库，避免测试依赖本机真实微信数据。"""
+    conn = sqlite3.connect(path)
+    cur = conn.cursor()
+    cur.execute('CREATE TABLE name2id (rowid INTEGER PRIMARY KEY, username TEXT)')
+    cur.execute(
+        'CREATE TABLE message_fts_v4_0 ('
+        'session_id INTEGER, acontent TEXT, create_time INTEGER)'
+    )
+    now = int(time.time())
+    cur.execute("INSERT INTO name2id (rowid, username) VALUES (1, '1001@chatroom')")
+    cur.execute(
+        'INSERT INTO message_fts_v4_0 (session_id, acontent, create_time) VALUES (?, ?, ?)',
+        (1, '今天的合成测试消息用于路由验证', now - 60),
+    )
+    conn.commit()
+    conn.close()
+
+
 class CardsIndexTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='rc-cards-')
         self.old_path = rc.CARDS_PATH
+        self.old_open_fts = rc._open_fts
+        self.old_load_config = rc.load_config
+        self.old_display_names = rc.display_names
         rc.CARDS_PATH = os.path.join(self.tmp, 'cards', 'sessions.json')
+        self.fts_db = os.path.join(self.tmp, 'message_fts.db')
+        _make_synthetic_fts_db(self.fts_db)
+        rc.load_config = lambda: {'ntDbPath': os.path.join(self.tmp, 'message_0.db')}
+        rc._open_fts = lambda _cfg: (sqlite3.connect(self.fts_db), self.fts_db)
+        rc.display_names = lambda _cfg: {'1001@chatroom': '合成测试群'}
 
     def tearDown(self):
         rc.CARDS_PATH = self.old_path
+        rc._open_fts = self.old_open_fts
+        rc.load_config = self.old_load_config
+        rc.display_names = self.old_display_names
         for root, dirs, files in os.walk(self.tmp, topdown=False):
             for name in files:
                 os.unlink(os.path.join(root, name))

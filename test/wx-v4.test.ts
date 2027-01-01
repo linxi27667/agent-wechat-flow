@@ -325,8 +325,13 @@ test('isStrictHeaderLineMatch 支持偏旁折叠/人数后缀并拦截误匹配�
   assert.equal(isStrictHeaderLineMatch('文件传输aa', '文件传输助手'), false)
 
   const eng = resolveDesktopEngine()
-  assert.equal(eng.mode, 'builtin-win32')
-  assert.equal(eng.available, true)
+  if (process.platform === 'win32') {
+    assert.equal(eng.mode, 'builtin-win32')
+    assert.equal(eng.available, true)
+  } else {
+    assert.equal(eng.mode, 'none')
+    assert.equal(eng.available, false)
+  }
 
   if (process.platform === 'win32') {
     const exePath = ensureNativeDesktopHelper()

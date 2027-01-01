@@ -51,7 +51,7 @@ OVERLAP = 4096          # 跨块边界的字面量
 NEAR_WINDOW = 256 * 1024
 MASKED_PREFIXES = None  # 首次使用时算（依赖 XOR_MASK）  # 在 Cipher 字符串附近找 blob 的半径
 
-kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+kernel32 = ctypes.WinDLL('kernel32', use_last_error=True) if hasattr(ctypes, 'WinDLL') else None
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_VM_READ = 0x0010
 MEM_COMMIT = 0x1000
@@ -68,6 +68,8 @@ class MBI(ctypes.Structure):
 
 
 def _setup_api():
+    if kernel32 is None:
+        raise RuntimeError('dbkey_scan 进程内存扫描仅支持 Windows')
     k = kernel32
     k.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
     k.OpenProcess.restype = wt.HANDLE

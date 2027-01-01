@@ -67,9 +67,13 @@ short_txt = nd._extract_wx_voice_text(make_packed('收到马上处理'))
 long_src = '测试长语音转文字分段内容，' * 12
 long_txt = nd._extract_wx_voice_text(make_packed(long_src))
 bad = nd._extract_wx_voice_text(b'\\x08\\x02\\x10\\x01X\\x00')
-print(json.dumps({'short': short_txt, 'long_ok': long_txt == long_src, 'bad': bad}, ensure_ascii=False))`,
+print(json.dumps({'short': short_txt, 'long_ok': long_txt == long_src, 'bad': bad}, ensure_ascii=True))`,
     ],
-    { encoding: 'utf8', windowsHide: true },
+    {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+    },
   )
   const parsed = JSON.parse(out.trim())
   assert.equal(parsed.short, '收到马上处理')

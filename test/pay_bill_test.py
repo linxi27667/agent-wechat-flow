@@ -17,7 +17,10 @@ import tempfile
 import unittest
 from datetime import datetime
 
-import openpyxl
+try:
+    import openpyxl
+except ImportError:
+    openpyxl = None
 
 SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts')
 sys.path.insert(0, SCRIPTS)
@@ -71,6 +74,8 @@ class PayBillTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _bill(self, name, rows, header_offset=16):
+        if openpyxl is None:
+            self.skipTest('openpyxl 未装（可选依赖）')
         p = os.path.join(self.tmp, name)
         make_bill(p, rows, header_offset)
         return p

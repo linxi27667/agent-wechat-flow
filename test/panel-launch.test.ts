@@ -24,7 +24,7 @@ const only = (target: string) => (p: string) => p === target
 test('找 Electron：包内优先，找不到全局再找一层', () => {
   const packageRoot = join('C:', 'proj')
   const localAppData = join('C:', 'Users', 'u', 'AppData', 'Local')
-  const r = resolveElectronBinary({ packageRoot, localAppData, exists: none })
+  const r = resolveElectronBinary({ packageRoot, localAppData, platform: 'win32', exists: none })
   assert.equal(r.found, null)
   assert.ok(r.candidates.length >= 2, '至少有包内与全局两个候选')
   assert.match(r.candidates[0], /node_modules[\\/]electron[\\/]dist[\\/]electron\.exe$/)
@@ -36,7 +36,7 @@ test('包内没有、全局有 → 用全局那个', () => {
   // `'C:/Users/…/electron.exe'.replace(/\//g, '\\')`，在 Linux 上永远匹配不上（CI 抓到了）。
   const localAppData = join('C:', 'Users', 'u', 'AppData', 'Local')
   const globalElectron = join(localAppData, 'npm', 'node_modules', 'electron', 'dist', 'electron.exe')
-  const r = resolveElectronBinary({ packageRoot: join('C:', 'proj'), localAppData, exists: only(globalElectron) })
+  const r = resolveElectronBinary({ packageRoot: join('C:', 'proj'), localAppData, platform: 'win32', exists: only(globalElectron) })
   assert.equal(r.found, globalElectron, `实际拿到 ${r.found}`)
 })
 

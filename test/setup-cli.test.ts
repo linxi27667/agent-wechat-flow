@@ -58,7 +58,8 @@ test('setup previews the plan without touching anything', () => {
       assert.equal(body.substitutions.length, 1)
     } else {
       assert.ok(body.packages.includes('sqlcipher3'))
-      assert.equal(body.substitutions.length, 0)
+      assert.ok(!body.packages.includes('pymem'))
+      assert.ok(body.substitutions.some((s: string) => /pymem/.test(s)))
     }
   })
 })
