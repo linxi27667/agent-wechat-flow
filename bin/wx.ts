@@ -21,6 +21,12 @@ import {
   parseDigestFormat,
   type DigestFormat,
 } from '../src/wx/digestAction.js'
+import {
+  formatOfflineDigest,
+  parseOfflineDigestFormat,
+  runOfflineMirrorDigest,
+  type OfflineDigestFormat,
+} from '../src/wx/offlineDigest.js'
 import { findChatDocumentByName, formatDocResult, readChatDocument } from '../src/wx/doc.js'
 import {
   buildTruncationHint,
@@ -1017,8 +1023,9 @@ program
 
 program
   .command('digest')
-  .description('聚合近期多个活跃会话的新消息，或以 --tasks 离线提取行动项/决策/@待回复/未决问题/附件并导出 Obsidian 任务清单')
+  .description('聚合近期多个活跃会话的新消息，或通过 --from 读取本地镜像切片离线提取待办/风险/决策与脱敏周报（支持 json/md/obsidian/html）')
   .option('--source <src>', '数据源: wechat | wecom | all')
+  .option('--from <paths...>', '纯离线模式：读取本地导出的 Markdown/JSONL 聊天镜像切片或目录（绝不连微信/企微客户端）')
   .option('--since <expr>', '起始时间，如 24h / 7d / YYYY-MM-DD', '24h')
   .option('--until <expr>', '结束时间')
   .option('--type <kind>', '会话类型: all | group | dm | official', 'all')
@@ -1026,11 +1033,13 @@ program
   .option('--max-sessions <number>', '最多聚合会话数', '15')
   .option('--max-per-chat <number>', '每个会话最多提取条数', '30')
   .option('--tasks', '启用纯离线确定性行动项、决策、待回复 @提及、未决问题与附件提炼（零外部 API，带来源溯源引用）')
-  .option('--self <names>', '配合 --tasks：本人称呼/群昵称（逗号分隔，用于精准识别 @我 是否已回复）')
+  .option('--self <names>', '配合 --tasks / --from：本人称呼/群昵称（逗号分隔，用于精准识别 @我 是否已回复）')
+  .option('--no-redact', '配合 --from：关闭内置敏感信息（手机号/身份证/口令/密钥/邮箱）自动脱敏滤网（默认开启）')
+  .option('--title <text>', '配合 --from：自定义脱敏周报标题')
   .option('--with-media', '为聚合中的图片/文件/语音补充本地绝对路径（企微定位 Cache，微信批解密）')
   .option('--show-id', '显示会话原始 ID')
   .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '20000')
-  .option('--format <fmt>', '输出格式: text | md | json | jsonl | obsidian', 'text')
+  .option('--format <fmt>', '输出格式: text | md | json | jsonl | obsidian | html', 'text')
   .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
   .option('--allow-git-repo', '显式允许写入 Git 仓库')
   .option('--push-webhook <urlOrAlias>', '将聚合结果自动分片并通过企微群机器人 Webhook 推送')
@@ -1038,6 +1047,45 @@ program
   .option('--execute', '显式执行真实 Webhook 推送（省略则仅 --dry-run 预检分片与目标）')
   .option('--allow-duplicate', '允许 10 分钟内重复推送相同内容')
   .action(async (opts) => {
+    const rawFrom = Array.isArray(opts.from) ? opts.from.map((p: unknown) => String(p)).filter(Boolean) : []
+    if (rawFrom.length > 0) {
+      let offFmt: OfflineDigestFormat
+      try {
+        offFmt = parseOfflineDigestFormat(opts.format === 'text' ? 'md' : opts.format)
+      } catch (e: any) {
+        failAndExit('INVALID_ARGUMENT', String(e?.message || e), 'text')
+      }
+      const errFmt: WxFormat = offFmt === 'json' ? 'json' : 'text'
+      const maxChars = parseIntArg(opts.maxChars, 'max-chars', 0, 2_000_000, errFmt)
+      const src = opts.source ? resolveSource(opts.source, errFmt) : 'all'
+      let sinceSec: number | undefined
+      let untilSec: number | undefined
+      try {
+        if (opts.since && opts.since !== '24h') sinceSec = parseSinceToTimestamp(String(opts.since))
+        if (opts.until) untilSec = parseUntilToTimestamp(String(opts.until))
+      } catch (e: any) {
+        failAndExit('INVALID_ARGUMENT', String(e?.message || e), errFmt)
+      }
+      const chats = opts.chats ? String(opts.chats).split(',').map((s) => s.trim()).filter(Boolean) : undefined
+      const selfNames = opts.self ? String(opts.self).split(',').map((s) => s.trim()).filter(Boolean) : undefined
+      try {
+        const report = runOfflineMirrorDigest(rawFrom, {
+          sinceSec,
+          untilSec,
+          chats,
+          source: src,
+          selfNames,
+          redact: opts.redact !== false,
+          title: opts.title ? String(opts.title) : undefined,
+        })
+        const rendered = formatOfflineDigest(report, offFmt, { maxChars })
+        emitOutput(rendered, errFmt, opts)
+        return
+      } catch (e: any) {
+        failAndExit('OFFLINE_DIGEST_FAILED', String(e?.message || e), errFmt)
+      }
+    }
+
     const digestFmt = safeParseDigestFormat(opts.format)
     const fmt: WxFormat = digestFmt === 'obsidian' ? 'md' : digestFmt
     const src = resolveSource(opts.source, fmt)
@@ -1144,6 +1192,64 @@ program
       emitOutput(rendered, fmt, opts)
     } catch (e: any) {
       failAndExit('DIGEST_FAILED', String(e?.message || e), fmt)
+    }
+  })
+
+program
+  .command('action-items <inputs...>')
+  .alias('offline-digest')
+  .description('纯离线读取本地导出的 Markdown/JSONL 聊天镜像切片，按确定性规则提取待办/风险/审批/决策并生成自动脱敏周报（绝不连微信/企微客户端）')
+  .option('--source <src>', '筛选来源: wechat | wecom | all', 'all')
+  .option('--since <expr>', '可选起始时间，如 7d / YYYY-MM-DD')
+  .option('--until <expr>', '可选截止时间')
+  .option('--chats <list>', '仅聚合指定会话（逗号分隔）')
+  .option('--self <names>', '本人称呼/群昵称（逗号分隔，用于识别 @我 是否已回复）')
+  .option('--no-redact', '关闭内置敏感信息自动脱敏滤网（默认开启）')
+  .option('--title <text>', '自定义周报标题')
+  .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '0')
+  .option('--format <fmt>', '输出格式: json | md | obsidian | html | text', 'md')
+  .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
+  .option('--allow-git-repo', '显式允许写入 Git 仓库')
+  .action(async (inputs: string[], opts) => {
+    let offFmt: OfflineDigestFormat
+    try {
+      offFmt = parseOfflineDigestFormat(opts.format)
+    } catch (e: any) {
+      failAndExit('INVALID_ARGUMENT', String(e?.message || e), 'text')
+    }
+    const errFmt: WxFormat = offFmt === 'json' ? 'json' : 'text'
+    const src = resolveSource(opts.source, errFmt)
+    const maxChars = parseIntArg(opts.maxChars, 'max-chars', 0, 2_000_000, errFmt)
+
+    let sinceSec: number | undefined
+    let untilSec: number | undefined
+    try {
+      if (opts.since) sinceSec = parseSinceToTimestamp(String(opts.since))
+      if (opts.until) untilSec = parseUntilToTimestamp(String(opts.until))
+    } catch (e: any) {
+      failAndExit('INVALID_ARGUMENT', String(e?.message || e), errFmt)
+    }
+    if (sinceSec !== undefined && untilSec !== undefined && sinceSec > untilSec) {
+      failAndExit('INVALID_ARGUMENT', '--since 不能晚于 --until', errFmt)
+    }
+
+    const chats = opts.chats ? String(opts.chats).split(',').map((s) => s.trim()).filter(Boolean) : undefined
+    const selfNames = opts.self ? String(opts.self).split(',').map((s) => s.trim()).filter(Boolean) : undefined
+
+    try {
+      const report = runOfflineMirrorDigest(inputs, {
+        sinceSec,
+        untilSec,
+        chats,
+        source: src,
+        selfNames,
+        redact: opts.redact !== false,
+        title: opts.title ? String(opts.title) : undefined,
+      })
+      const rendered = formatOfflineDigest(report, offFmt, { maxChars })
+      emitOutput(rendered, errFmt, opts)
+    } catch (e: any) {
+      failAndExit('OFFLINE_DIGEST_FAILED', String(e?.message || e), errFmt)
     }
   })
 
