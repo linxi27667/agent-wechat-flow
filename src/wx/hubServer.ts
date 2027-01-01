@@ -75,9 +75,9 @@ export interface RunningHubServer {
 function readPackageVersion(pkgRoot?: string): string {
   try {
     const raw = readFileSync(join(pkgRoot || resolvePackageRoot(import.meta.url), 'package.json'), 'utf8')
-    return String(JSON.parse(raw).version || '5.1.0')
+    return String(JSON.parse(raw).version || '5.2.0')
   } catch {
-    return '5.1.0'
+    return '5.2.0'
   }
 }
 

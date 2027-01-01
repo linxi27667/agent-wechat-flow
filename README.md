@@ -1,4 +1,9 @@
-# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v5.1.0）
+# agent-wechat-flow（CLI-First 微信 & 企业微信读写一体引擎 v5.2.0）
+
+> **v5.2.0 纯离线确定性行动项提炼与 Obsidian 任务清单导出（`im digest --tasks --format obsidian`）**：
+> - **零外部 API 确定性提炼引擎（`src/wx/digestAction.ts`）**：跨个人微信 + 企业微信统一消息流，纯离线识别**承诺与行动项**、**截止时间节点**、**拍板决策与审批结论**（自动排除反问/征询伪决策）、**尚未收到回复的 `@提及`**（结合同会话后续回复窗与 `--self` 别名消歧）、**未决问题**（自动识别他人是否已回答）与**流转文件/链接/本地媒体路径**；
+> - **确定性去重与全链路溯源引用**：对同会话重复催办/提醒自动归并计数（`duplicateCount`），保留全部原始消息引用 `[msgId | YYYY-MM-DD HH:MM | sender]`，每条结论都可精准回溯原话；
+> - **Obsidian 原生 Markdown 导出（`--format obsidian`）**：一键输出带标准 YAML Frontmatter（`title / date / type: im-digest / sources / window / open_tasks / decisions / tags`）与 `- [ ]` 可勾选任务清单的笔记文本（支持 `--out` 安全落盘与 `--push-webhook` 推送）。
 
 > **v5.1.0 发送可靠性与防误发全面加固**：
 > - **企微 `@成员` 段解码与批量 `@` 校验**：`decodeWecomRichSegments` 完整解码 `kind=5` `@成员` 段，与群成员名单消歧、去重摘要绑定及双端读库回验对齐；
@@ -48,6 +53,8 @@ im doctor      # 一次检查双源健康状态与可操作诊断（脱敏）
 im ls --since 24h -n 20                         # 同时拉取个人微信 + 企微最近活跃会话（带 [微信]/[企微] 标签）
 im grep "关键词" -C 2 -n 15                     # 并行双库搜索并按时间合并命中与上下文窗口
 im briefing --since 24h --max-sessions 12       # 自动提取 @提及、拍板决策、阻塞异常与近期流转文件/卡片
+im digest --since 24h --tasks --format obsidian # 离线提取行动项/决策/待回复@提及/未决问题并导出 Obsidian 任务清单
+im digest --since 7d --tasks --with-media --format json --out "%LOCALAPPDATA%\im-tasks.json"
 im watch --since 10m --interval 3               # 实时只读流式监听新消息（支持 --keyword / --chats / --format jsonl）
 im read "会话或联系人名" --since 24h --with-media
 ```

@@ -18,6 +18,18 @@ purpose** - a hand-written "latest is X" is exactly the claim that goes stale he
 
 All notable user-facing changes are recorded here. This project follows [Semantic Versioning](https://semver.org/).
 
+## 5.2.0
+
+> 纯离线确定性行动项、决策、待回复 `@提及`、未决问题与附件提炼引擎 + Obsidian YAML/Task 清单导出。
+
+- **确定性行动项与决策提炼引擎（`src/wx/digestAction.ts`）**：零外部 API 依赖，跨个人微信与企业微信统一会话消息流自动分类提取承诺与待办、截止时间、已拍板决策（排除疑问句误判）、同会话尚未收到回复的 `@提及`（支持 `--self` 本人称呼消歧）、无人回答的未决问题及流转附件/媒体路径。
+- **确定性去重与全链路溯源引用**：同会话重复催办自动归并并累积 `citations[]`，每条输出固定附带 `[msgId | YYYY-MM-DD HH:MM | sender]` 原话引用，便于审计复核。
+- **Obsidian 原生任务清单导出与 CLI 集成（`im digest --tasks --format obsidian`）**：`digest` 新增 `--tasks`、`--self <names>` 与 `--format obsidian`，输出包含标准 YAML Frontmatter 与 `- [ ]` 任务清单的 Markdown，兼容 `text | md | json | jsonl | obsidian` 全格式、字符预算截断（`--max-chars`）及 `--push-webhook`。
+
+## 5.1.0
+
+> 发送可靠性与防误发全面加固：企微 `@成员` 段完整解码、严格文件/图片/撤回回读、损坏台账与策略 Fail-Closed、Caps Lock 语音防打断、下拉候选碰撞守卫、凭据脱敏与跨平台 CI 修复。
+
 ## 5.0.0
 
 > 双轨架构深度升级：零逆向协议依赖安全底座（`--backend local` 默认）全面对齐 `thisnick/agent-wechat` 的 Hub/SSE/Tokens/Linux Profile/OpenClaw 生态，并将非官方直连协议封装为默认禁用、受策略硬锁与风险确认双重保护的外部 `/v1` 适配器（`--backend protocol`）。同时回迁合并转发（`type=19`）与 `Rec/<rec_id>` 附件解析。

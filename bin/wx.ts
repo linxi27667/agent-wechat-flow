@@ -15,6 +15,12 @@ import { formatCapabilitiesText, inspectCapabilities } from '../src/wx/capabilit
 import { mapWithConcurrency } from '../src/wx/concurrency.js'
 import { buildContextBlocks, formatContextBlocks, type ContextBlock } from '../src/wx/context.js'
 import { attachDigestMedia, collectDigestSections, formatDigest, type DigestSection } from '../src/wx/digest.js'
+import {
+  extractDigestActions,
+  formatDigestActions,
+  parseDigestFormat,
+  type DigestFormat,
+} from '../src/wx/digestAction.js'
 import { findChatDocumentByName, formatDocResult, readChatDocument } from '../src/wx/doc.js'
 import {
   buildTruncationHint,
@@ -132,6 +138,14 @@ function failAndExit(code: string, message: string, format: WxFormat = 'text'): 
 function safeParseFormat(raw: unknown): WxFormat {
   try {
     return parseFormat(raw)
+  } catch (e: any) {
+    failAndExit('INVALID_ARGUMENT', String(e?.message || e), 'text')
+  }
+}
+
+function safeParseDigestFormat(raw: unknown): DigestFormat {
+  try {
+    return parseDigestFormat(raw)
   } catch (e: any) {
     failAndExit('INVALID_ARGUMENT', String(e?.message || e), 'text')
   }
@@ -417,7 +431,7 @@ program
   .name(defaultSrc === 'wecom' ? 'wecom' : (defaultSrc === 'all' ? 'im' : 'wx'))
   .description('AI-Native CLI-First 微信与企业微信读写一体引擎（支持 local 安全底座 + opt-in protocol 适配器 + Hub/OpenClaw）')
   .option('--source <src>', '数据源: wechat | wecom | all', defaultSrc)
-  .version('5.1.0')
+  .version('5.2.0')
 
 program
   .command('doctor')
@@ -1003,7 +1017,7 @@ program
 
 program
   .command('digest')
-  .description('聚合近期多个活跃会话的新消息为单份紧凑日报文本（支持 --push-webhook 直推企微群机器人）')
+  .description('聚合近期多个活跃会话的新消息，或以 --tasks 离线提取行动项/决策/@待回复/未决问题/附件并导出 Obsidian 任务清单')
   .option('--source <src>', '数据源: wechat | wecom | all')
   .option('--since <expr>', '起始时间，如 24h / 7d / YYYY-MM-DD', '24h')
   .option('--until <expr>', '结束时间')
@@ -1011,10 +1025,12 @@ program
   .option('--chats <list>', '仅聚合指定会话（显示名或 ID 子串，逗号分隔）')
   .option('--max-sessions <number>', '最多聚合会话数', '15')
   .option('--max-per-chat <number>', '每个会话最多提取条数', '30')
+  .option('--tasks', '启用纯离线确定性行动项、决策、待回复 @提及、未决问题与附件提炼（零外部 API，带来源溯源引用）')
+  .option('--self <names>', '配合 --tasks：本人称呼/群昵称（逗号分隔，用于精准识别 @我 是否已回复）')
   .option('--with-media', '为聚合中的图片/文件/语音补充本地绝对路径（企微定位 Cache，微信批解密）')
   .option('--show-id', '显示会话原始 ID')
   .option('--max-chars <number>', '输出字符预算上限（0 表示不限制）', '20000')
-  .option('--format <fmt>', '输出格式: text | md | json | jsonl', 'text')
+  .option('--format <fmt>', '输出格式: text | md | json | jsonl | obsidian', 'text')
   .option('--out <file>', '写入外部文件（默认拒绝写入 Git 仓库）')
   .option('--allow-git-repo', '显式允许写入 Git 仓库')
   .option('--push-webhook <urlOrAlias>', '将聚合结果自动分片并通过企微群机器人 Webhook 推送')
@@ -1022,7 +1038,8 @@ program
   .option('--execute', '显式执行真实 Webhook 推送（省略则仅 --dry-run 预检分片与目标）')
   .option('--allow-duplicate', '允许 10 分钟内重复推送相同内容')
   .action(async (opts) => {
-    const fmt = safeParseFormat(opts.format)
+    const digestFmt = safeParseDigestFormat(opts.format)
+    const fmt: WxFormat = digestFmt === 'obsidian' ? 'md' : digestFmt
     const src = resolveSource(opts.source, fmt)
     const chatType = safeParseChatType(opts.type, fmt)
     const maxSessions = parseIntArg(opts.maxSessions, 'max-sessions', 1, 200, fmt)
@@ -1043,6 +1060,7 @@ program
     await ensureConfigured(src, fmt)
 
     const chats = opts.chats ? String(opts.chats).split(',').map((s) => s.trim()).filter(Boolean) : undefined
+    const selfNames = opts.self ? String(opts.self).split(',').map((s) => s.trim()).filter(Boolean) : undefined
     try {
       let sections: DigestSection[] = []
       if (src === 'all') {
@@ -1076,6 +1094,30 @@ program
       }
       if (opts.withMedia && sections.length > 0) {
         await attachDigestMedia(sections, src === 'wecom' ? 'wecom' : 'wechat', { sinceSec, untilSec })
+      }
+      const useActionDigest = Boolean(opts.tasks) || digestFmt === 'obsidian'
+      if (useActionDigest) {
+        const actionReport = extractDigestActions(sections, {
+          sinceSec,
+          untilSec,
+          selfNames,
+        })
+        const rendered = formatDigestActions(actionReport, digestFmt, { maxChars })
+        if (opts.pushWebhook || opts.webhookEnv) {
+          const mdRendered = formatDigestActions(actionReport, 'md', {
+            maxChars: maxChars || 20000,
+          })
+          await pushMarkdownReportViaWebhook({
+            rendered,
+            mdRendered,
+            fmt,
+            opts,
+            fallbackLabel: 'digest-tasks-webhook',
+          })
+          return
+        }
+        emitOutput(rendered, fmt, opts)
+        return
       }
       const rendered = formatDigest(sections, fmt, {
         maxChars,
